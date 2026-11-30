@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/url"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync/atomic"
 
@@ -17,6 +18,9 @@ import (
 	"github.com/iMu3ic/cipd-meta-service/internal/index"
 	"github.com/iMu3ic/cipd-meta-service/internal/prpc"
 )
+
+// platformRe matches CIPD platform names such as "windows-amd64".
+var platformRe = regexp.MustCompile(`^[a-z0-9]+-[a-z0-9]+$`)
 
 type snapshot struct {
 	idx   *index.Index
@@ -62,6 +66,9 @@ func (s *Server) Apply(idx *index.Index) {
 	for _, p := range idx.Packages {
 		for _, inst := range p.Instances {
 			files[inst.File] = true
+			if inst.Client != nil {
+				files[inst.Client.File] = true
+			}
 		}
 	}
 	s.snap.Store(&snapshot{idx: idx, files: files})
@@ -71,6 +78,8 @@ func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /prpc/cipd.Repository/ResolveVersion", s.resolveVersion)
 	mux.HandleFunc("POST /prpc/cipd.Repository/GetInstanceURL", s.getInstanceURL)
+	mux.HandleFunc("POST /prpc/cipd.Repository/DescribeClient", s.describeClient)
+	mux.HandleFunc("GET /client", s.clientBinary)
 	mux.HandleFunc("GET /files/", s.serveFile)
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		log.Printf("unhandled: %s %s", r.Method, r.URL.Path)
@@ -136,14 +145,85 @@ func (s *Server) getInstanceURL(w http.ResponseWriter, r *http.Request) {
 		s.writeIndexError(w, err)
 		return
 	}
-	u := url.URL{Path: "/files/" + inst.File}
-	target := s.baseURL + u.EscapedPath()
-	if base := s.fileBase.Load(); base != nil && *base != "" {
-		u = url.URL{Path: "/" + inst.File}
-		target = *base + u.EscapedPath()
-	}
 	log.Printf("GetInstanceURL %s@%s", req.GetPackage(), inst.HexDigest)
-	prpc.WriteMessage(w, &caspb.ObjectURL{SignedUrl: target})
+	prpc.WriteMessage(w, &caspb.ObjectURL{SignedUrl: s.fileURL(inst.File)})
+}
+
+// fileURL is the URL a client downloads the stored file rel from: this
+// server's own /files/ endpoint, or the file base (Nexus) if one is set.
+func (s *Server) fileURL(rel string) string {
+	if base := s.fileBase.Load(); base != nil && *base != "" {
+		u := url.URL{Path: "/" + rel}
+		return *base + u.EscapedPath()
+	}
+	u := url.URL{Path: "/files/" + rel}
+	return s.baseURL + u.EscapedPath()
+}
+
+// describeClient answers "cipd selfupdate": where to download the client binary
+// of a package instance of infra/tools/cipd/<platform>, and its digest.
+func (s *Server) describeClient(w http.ResponseWriter, r *http.Request) {
+	var req repopb.DescribeClientRequest
+	if !prpc.Decode(w, r, &req) {
+		return
+	}
+	ref := req.GetInstance()
+	if ref == nil || ref.GetHashAlgo() != caspb.HashAlgo_SHA256 || !index.IsHexDigest(ref.GetHexDigest()) {
+		prpc.WriteError(w, prpc.CodeInvalidArgument, "unsupported or malformed instance reference")
+		return
+	}
+	inst, err := s.snap.Load().idx.Resolve(req.GetPackage(), ref.GetHexDigest())
+	if err != nil {
+		s.writeIndexError(w, err)
+		return
+	}
+	if inst.Client == nil {
+		prpc.WriteError(w, prpc.CodeNotFound, "no client binary for this instance")
+		return
+	}
+	log.Printf("DescribeClient %s@%s -> %s", req.GetPackage(), inst.HexDigest, inst.Client.SHA256)
+	resp := &repopb.DescribeClientResponse{
+		Instance: &repopb.Instance{
+			Package: req.GetPackage(),
+			Instance: &caspb.ObjectRef{
+				HashAlgo:  caspb.HashAlgo_SHA256,
+				HexDigest: inst.HexDigest,
+			},
+		},
+		ClientBinary: &caspb.ObjectURL{SignedUrl: s.fileURL(inst.Client.File)},
+		ClientSize:   inst.Client.Size,
+		ClientRefAliases: []*caspb.ObjectRef{
+			{HashAlgo: caspb.HashAlgo_SHA256, HexDigest: inst.Client.SHA256},
+		},
+		LegacySha1: inst.Client.SHA1,
+	}
+	prpc.WriteMessage(w, resp)
+}
+
+// clientBinary answers GET /client?platform=P&version=V, which the depot_tools
+// wrappers (cipd, cipd.bat, .cipd_impl.ps1) use to bootstrap the client. It
+// redirects to the client binary of infra/tools/cipd/P at version V.
+func (s *Server) clientBinary(w http.ResponseWriter, r *http.Request) {
+	platform := r.URL.Query().Get("platform")
+	version := r.URL.Query().Get("version")
+	if !platformRe.MatchString(platform) || version == "" {
+		http.Error(w, "bad request: platform and version are required", http.StatusBadRequest)
+		return
+	}
+	if hexDigest, ok := index.HexFromInstanceID(version); ok {
+		version = hexDigest
+	}
+	pkg := index.ClientPackage(platform)
+	inst, err := s.snap.Load().idx.Resolve(pkg, version)
+	if err != nil || inst.Client == nil {
+		if errors.Is(err, index.ErrNotFound) && !strings.ContainsAny(version, " \t\r\n") {
+			log.Printf("MISSING %s %s", pkg, version)
+		}
+		http.NotFound(w, r)
+		return
+	}
+	log.Printf("client %s %s -> %s", platform, version, inst.Client.SHA256)
+	http.Redirect(w, r, s.fileURL(inst.Client.File), http.StatusFound)
 }
 
 // serveFile serves only files listed in the index.

@@ -26,6 +26,7 @@ var (
 	ErrInvalid  = errors.New("invalid argument")
 
 	hexDigestRe = regexp.MustCompile(`^[0-9a-f]{64}$`)
+	sha1HexRe   = regexp.MustCompile(`^[0-9a-f]{40}$`)
 	pkgNameRe   = regexp.MustCompile(`^[a-z0-9_.-]+(/[a-z0-9_.-]+)*$`)
 	refRe       = regexp.MustCompile(`^[a-z0-9_./-]{1,256}$`)
 )
@@ -36,6 +37,37 @@ type Instance struct {
 	HexDigest string `json:"hex_digest"`
 	Size      int64  `json:"size"`
 	File      string `json:"file"` // path relative to the store root
+
+	// Client is set only on instances of infra/tools/cipd/<platform>: the
+	// unpacked CIPD client binary, which "cipd selfupdate" and the /client
+	// endpoint hand out.
+	Client *Client `json:"client,omitempty"`
+}
+
+// Client is a CIPD client binary extracted from its package.
+// File is relative to the store root, like Instance.File. SHA256 is the digest
+// of the binary itself, the value that cipd_client_version.digests lists.
+type Client struct {
+	File   string `json:"file"`
+	SHA256 string `json:"sha256"`
+	SHA1   string `json:"sha1,omitempty"`
+	Size   int64  `json:"size"`
+}
+
+const clientPackagePrefix = "infra/tools/cipd/"
+
+// ClientPackage returns the name of the package that holds the CIPD client for
+// a platform such as "windows-amd64".
+func ClientPackage(platform string) string { return clientPackagePrefix + platform }
+
+// ClientPlatform reports whether name is a CIPD client package, and for which
+// platform.
+func ClientPlatform(name string) (string, bool) {
+	platform, ok := strings.CutPrefix(name, clientPackagePrefix)
+	if !ok || platform == "" || strings.Contains(platform, "/") {
+		return "", false
+	}
+	return platform, true
 }
 
 // Package holds the instances of one package, plus its refs and tags.
@@ -197,6 +229,11 @@ func (idx *Index) Validate() error {
 			case !filepath.IsLocal(inst.File) || strings.ContainsRune(inst.File, '\\'):
 				return fmt.Errorf("package %q: unsafe file path %q", name, inst.File)
 			}
+			if inst.Client != nil {
+				if err := validateClient(name, inst.Client); err != nil {
+					return err
+				}
+			}
 			known[inst.HexDigest] = true
 		}
 		for ref, digest := range p.Refs {
@@ -215,6 +252,23 @@ func (idx *Index) Validate() error {
 				return fmt.Errorf("package %q: tag %q points to unknown instance", name, tag)
 			}
 		}
+	}
+	return nil
+}
+
+func validateClient(pkg string, c *Client) error {
+	if _, ok := ClientPlatform(pkg); !ok {
+		return fmt.Errorf("package %q: only infra/tools/cipd/<platform> instances can have a client binary", pkg)
+	}
+	switch {
+	case !hexDigestRe.MatchString(c.SHA256):
+		return fmt.Errorf("package %q: invalid client sha256 %q", pkg, c.SHA256)
+	case c.SHA1 != "" && !sha1HexRe.MatchString(c.SHA1):
+		return fmt.Errorf("package %q: invalid client sha1 %q", pkg, c.SHA1)
+	case c.Size <= 0:
+		return fmt.Errorf("package %q: client size must be positive", pkg)
+	case !filepath.IsLocal(c.File) || strings.ContainsRune(c.File, '\\'):
+		return fmt.Errorf("package %q: unsafe client file path %q", pkg, c.File)
 	}
 	return nil
 }
