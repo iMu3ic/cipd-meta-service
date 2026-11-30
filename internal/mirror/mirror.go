@@ -6,8 +6,11 @@
 package mirror
 
 import (
+	"archive/zip"
+	"bufio"
 	"bytes"
 	"context"
+	"crypto/sha1"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -23,7 +26,13 @@ import (
 	"github.com/iMu3ic/cipd-meta-service/internal/storage"
 )
 
-const snapshotDir = "snapshots"
+const (
+	snapshotDir = "snapshots"
+
+	// Limits for extracting the CIPD client: the real client is about 15 MB.
+	maxClientPackage = 256 << 20
+	maxClientBinary  = 256 << 20
+)
 
 // ErrConflict means a tag or ref in the index disagrees with upstream.
 var ErrConflict = errors.New("conflict")
@@ -46,6 +55,11 @@ type Mirror struct {
 	Indexes storage.Storage
 	// Now returns the current time; time.Now if nil.
 	Now func() time.Time
+	// ClientDigests maps a platform to the SHA-256 that the extracted CIPD
+	// client must have, normally read from depot_tools'
+	// cipd_client_version.digests. If it is set, a client for a platform
+	// that is missing from it, or with another digest, is refused.
+	ClientDigests map[string]string
 }
 
 // Request asks to mirror one version of one package.
@@ -71,10 +85,13 @@ type Result struct {
 	Binding string
 	// BindingChanged is true if Binding was added or moved.
 	BindingChanged bool
+	// ClientChanged is true if the CIPD client binary is (or would be)
+	// extracted from this instance and recorded in the index.
+	ClientChanged bool
 }
 
 // Changed reports whether the index changes.
-func (r *Result) Changed() bool { return r.NewInstance || r.BindingChanged }
+func (r *Result) Changed() bool { return r.NewInstance || r.BindingChanged || r.ClientChanged }
 
 // InstancePath is where the file of an instance is stored.
 func InstancePath(pkg, hexDigest string) string {
@@ -173,6 +190,9 @@ func (m *Mirror) Run(ctx context.Context, req Request) (*Result, error) {
 		}
 	}
 	res.NewInstance = existing == nil
+	if _, isClient := index.ClientPlatform(req.Package); isClient {
+		res.ClientChanged = existing == nil || existing.Client == nil
+	}
 	if kind != bindNone {
 		res.Binding = req.Version
 		res.BindingChanged = !hasCurrent || current != digest
@@ -204,6 +224,14 @@ func (m *Mirror) Run(ctx context.Context, req Request) (*Result, error) {
 			Size:      size,
 			File:      rel,
 		}
+	}
+
+	if res.ClientChanged {
+		client, err := m.extractClient(ctx, req.Package, inst)
+		if err != nil {
+			return nil, err
+		}
+		inst.Client = client
 	}
 
 	p := idx.AddInstance(req.Package, inst)
@@ -285,4 +313,132 @@ func (m *Mirror) ensureFile(ctx context.Context, pkg, id, digest, rel string) (i
 		return 0, false, fmt.Errorf("uploading %s: %w", rel, err)
 	}
 	return size, true, nil
+}
+
+// extractClient takes the CIPD client binary out of the package file of inst,
+// stores it in Files and returns its description for the index.
+func (m *Mirror) extractClient(ctx context.Context, pkg string, inst index.Instance) (*index.Client, error) {
+	platform, _ := index.ClientPlatform(pkg)
+
+	rc, err := m.Files.Get(ctx, inst.File)
+	if err != nil {
+		return nil, fmt.Errorf("reading %s: %w", inst.File, err)
+	}
+	defer rc.Close()
+	pkgData, err := io.ReadAll(io.LimitReader(rc, maxClientPackage+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(pkgData) > maxClientPackage {
+		return nil, fmt.Errorf("%s is larger than %d bytes", inst.File, maxClientPackage)
+	}
+	zr, err := zip.NewReader(bytes.NewReader(pkgData), int64(len(pkgData)))
+	if err != nil {
+		return nil, fmt.Errorf("%s is not a package file: %w", inst.File, err)
+	}
+	var entry *zip.File
+	for _, f := range zr.File {
+		if f.Name == "cipd" || f.Name == "cipd.exe" {
+			if entry != nil {
+				return nil, fmt.Errorf("%s: more than one cipd binary", inst.File)
+			}
+			entry = f
+		}
+	}
+	if entry == nil {
+		return nil, fmt.Errorf("%s: no cipd or cipd.exe in the package", inst.File)
+	}
+	er, err := entry.Open()
+	if err != nil {
+		return nil, err
+	}
+	defer er.Close()
+	bin, err := io.ReadAll(io.LimitReader(er, maxClientBinary+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(bin) > maxClientBinary {
+		return nil, fmt.Errorf("the client in %s is larger than %d bytes", inst.File, maxClientBinary)
+	}
+
+	sum256 := sha256.Sum256(bin)
+	digest := hex.EncodeToString(sum256[:])
+	if m.ClientDigests != nil {
+		want, ok := m.ClientDigests[platform]
+		if !ok {
+			return nil, fmt.Errorf("platform %s is not in the client digests file", platform)
+		}
+		if want != digest {
+			return nil, fmt.Errorf("the client for %s has SHA-256 %s, the digests file expects %s; refusing it", platform, digest, want)
+		}
+	}
+	sum1 := sha1.Sum(bin)
+
+	rel := path.Join("clients", platform, digest, entry.Name)
+	exists, err := m.Files.Exists(ctx, rel)
+	if err != nil {
+		return nil, err
+	}
+	if exists {
+		if err := m.verifyStored(ctx, rel, digest); err != nil {
+			return nil, err
+		}
+	} else if err := m.Files.Put(ctx, rel, bytes.NewReader(bin), int64(len(bin))); err != nil {
+		return nil, fmt.Errorf("uploading %s: %w", rel, err)
+	}
+	return &index.Client{
+		File:   rel,
+		SHA256: digest,
+		SHA1:   hex.EncodeToString(sum1[:]),
+		Size:   int64(len(bin)),
+	}, nil
+}
+
+// verifyStored checks that a stored file has the given SHA-256.
+func (m *Mirror) verifyStored(ctx context.Context, rel, digest string) error {
+	rc, err := m.Files.Get(ctx, rel)
+	if err != nil {
+		return err
+	}
+	defer rc.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, rc); err != nil {
+		return err
+	}
+	if got := hex.EncodeToString(h.Sum(nil)); got != digest {
+		return fmt.Errorf("stored file %s has digest %s, expected %s: remove it manually", rel, got, digest)
+	}
+	return nil
+}
+
+// ParseClientDigests reads depot_tools' cipd_client_version.digests: lines of
+// "<platform> <algorithm> <hex digest>", with # comments. Only sha256 is used.
+func ParseClientDigests(r io.Reader) (map[string]string, error) {
+	digests := make(map[string]string)
+	sc := bufio.NewScanner(r)
+	for n := 1; sc.Scan(); n++ {
+		line := strings.TrimSpace(sc.Text())
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		f := strings.Fields(line)
+		if len(f) != 3 {
+			return nil, fmt.Errorf("line %d: want \"<platform> <algorithm> <digest>\", got %q", n, line)
+		}
+		if f[1] != "sha256" {
+			continue
+		}
+		digest := strings.ToLower(f[2])
+		if len(digest) != 64 {
+			return nil, fmt.Errorf("line %d: %q is not a SHA-256 digest", n, f[2])
+		}
+		digests[f[0]] = digest
+	}
+	if err := sc.Err(); err != nil {
+		return nil, err
+	}
+	if len(digests) == 0 {
+		return nil, errors.New("no sha256 digests found")
+	}
+	return digests, nil
 }

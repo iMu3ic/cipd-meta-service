@@ -36,6 +36,7 @@ func run() int {
 	nexusIndex := flag.String("nexus-index-url", "", "Nexus raw repository for index.json (must allow redeploy)")
 	moveRef := flag.Bool("allow-move-ref", false, "allow an existing ref to point to a new instance")
 	dryRun := flag.Bool("dry-run", false, "show what would change without downloading or writing")
+	clientDigests := flag.String("client-digests", "", "depot_tools cipd_client_version.digests: a CIPD client with another SHA-256 is refused")
 	flag.Parse()
 
 	reqs, err := requests(*pkg, *version, *list)
@@ -63,10 +64,26 @@ func run() int {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
+	var digests map[string]string
+	if *clientDigests != "" {
+		f, err := os.Open(*clientDigests)
+		if err != nil {
+			log.Print(err)
+			return 2
+		}
+		digests, err = mirror.ParseClientDigests(f)
+		f.Close()
+		if err != nil {
+			log.Printf("%s: %v", *clientDigests, err)
+			return 2
+		}
+	}
+
 	m := &mirror.Mirror{
-		Upstream: &mirror.CLI{Binary: *cipdBin, ServiceURL: *upstream},
-		Files:    files,
-		Indexes:  indexes,
+		Upstream:      &mirror.CLI{Binary: *cipdBin, ServiceURL: *upstream},
+		Files:         files,
+		Indexes:       indexes,
+		ClientDigests: digests,
 	}
 	failed := 0
 	for _, req := range reqs {
@@ -78,8 +95,8 @@ func run() int {
 			failed++
 			continue
 		}
-		log.Printf("ok %s@%s id=%s new_instance=%t uploaded=%t binding=%q binding_changed=%t",
-			req.Package, req.Version, res.InstanceID, res.NewInstance, res.Uploaded, res.Binding, res.BindingChanged)
+		log.Printf("ok %s@%s id=%s new_instance=%t uploaded=%t binding=%q binding_changed=%t client_changed=%t",
+			req.Package, req.Version, res.InstanceID, res.NewInstance, res.Uploaded, res.Binding, res.BindingChanged, res.ClientChanged)
 	}
 	if failed > 0 {
 		log.Printf("%d of %d requests failed", failed, len(reqs))

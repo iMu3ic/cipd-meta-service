@@ -76,6 +76,35 @@ line `MISSING <package> <version>`. Turn the log into a mirror list:
     grep MISSING service.log | sed 's/.*MISSING //' | sort -u > missing.txt
     cipd-meta-mirror -list missing.txt -store-dir ./store
 
+## CIPD client distribution
+
+The depot_tools wrappers (`cipd`, `cipd.bat`) check the CIPD client on every
+run (`cipd selfupdate`) and download it from the backend when it is missing
+(`GET /client?platform=...&version=...`). The service answers both, so that
+wrappers pointed at it work without Google:
+
+- `POST /prpc/cipd.Repository/DescribeClient` returns the URL, size and SHA-256
+  of the unpacked client binary of an `infra/tools/cipd/<platform>` instance.
+- `GET /client?platform=P&version=V` redirects to that binary.
+
+`cipd-meta-mirror` extracts the binary from `infra/tools/cipd/<platform>`
+packages and records it in the index. Pass depot_tools' digests file to refuse
+any client that does not match what depot_tools pins:
+
+    V=$(cat depot_tools/cipd_client_version)
+    for p in linux-amd64 mac-arm64 windows-amd64; do
+      echo "infra/tools/cipd/$p $V"
+    done > cipd-client.txt
+    cipd-meta-mirror -list cipd-client.txt \
+      -client-digests depot_tools/cipd_client_version.digests \
+      -store-dir ./store
+
+Packages that are already in the index get their client added by running the
+same command again; nothing is downloaded twice.
+
+Upgrade the service before running the new mirror: the index now has an
+optional `client` field on instances, and older services reject unknown fields.
+
 ## Security notes
 
 - Read-only: no registration, tags or ACL endpoints; they return Unimplemented.

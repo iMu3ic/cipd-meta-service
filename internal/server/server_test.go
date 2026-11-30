@@ -9,6 +9,7 @@ import (
 	"log"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -297,5 +298,181 @@ func TestMissingVersionIsLogged(t *testing.T) {
 		&repopb.ResolveVersionRequest{Package: testPkg, Version: "version:9.9"})
 	if want := "MISSING test/pkg version:9.9"; !strings.Contains(buf.String(), want) {
 		t.Fatalf("log %q does not contain %q", buf.String(), want)
+	}
+}
+
+type clientFixture struct {
+	pkg       string
+	pkgDigest string
+	binDigest string
+	rel       string
+	bin       []byte
+}
+
+// newClientEnv serves an index with one CIPD client package whose binary is
+// stored in the root directory.
+func newClientEnv(t *testing.T) (*env, clientFixture) {
+	t.Helper()
+	e := newEnv(t)
+	bin := []byte("cipd-client-binary")
+	sum := sha256.Sum256(bin)
+	f := clientFixture{
+		pkg:       index.ClientPackage("windows-amd64"),
+		pkgDigest: strings.Repeat("a", 64),
+		binDigest: hex.EncodeToString(sum[:]),
+		bin:       bin,
+	}
+	f.rel = "clients/windows-amd64/" + f.binDigest + "/cipd.exe"
+
+	file := filepath.Join(filepath.Dir(e.indexPath), filepath.FromSlash(f.rel))
+	if err := os.MkdirAll(filepath.Dir(file), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(file, bin, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	idx := &index.Index{}
+	p := idx.AddInstance(f.pkg, index.Instance{
+		HashAlgo:  index.HashSHA256,
+		HexDigest: f.pkgDigest,
+		Size:      1,
+		File:      "pkgs/c.cipd",
+		Client: &index.Client{
+			File:   f.rel,
+			SHA256: f.binDigest,
+			SHA1:   strings.Repeat("c", 40),
+			Size:   int64(len(bin)),
+		},
+	})
+	p.Tags["git_revision:abc"] = f.pkgDigest
+	e.srv.Apply(idx)
+	return e, f
+}
+
+// getRaw does not follow redirects.
+func (e *env) getRaw(t *testing.T, path string) *http.Response {
+	t.Helper()
+	client := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}}
+	resp, err := client.Get(e.ts.URL + path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { resp.Body.Close() })
+	return resp
+}
+
+func TestDescribeClient(t *testing.T) {
+	e, f := newClientEnv(t)
+	resp, body := e.call(t, "DescribeClient", prpcBinary, &repopb.DescribeClientRequest{
+		Package:  f.pkg,
+		Instance: &caspb.ObjectRef{HashAlgo: caspb.HashAlgo_SHA256, HexDigest: f.pkgDigest},
+	})
+	if resp.StatusCode != 200 || grpcCode(resp) != "0" {
+		t.Fatalf("status %d, grpc code %q", resp.StatusCode, grpcCode(resp))
+	}
+	var got repopb.DescribeClientResponse
+	if err := proto.Unmarshal(body, &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.GetInstance().GetPackage() != f.pkg || got.GetInstance().GetInstance().GetHexDigest() != f.pkgDigest {
+		t.Fatalf("wrong instance: %v", got.GetInstance())
+	}
+	if want := publicBase + "/files/" + f.rel; got.GetClientBinary().GetSignedUrl() != want {
+		t.Fatalf("got URL %q, want %q", got.GetClientBinary().GetSignedUrl(), want)
+	}
+	if got.GetClientSize() != int64(len(f.bin)) {
+		t.Fatalf("size %d", got.GetClientSize())
+	}
+	aliases := got.GetClientRefAliases()
+	if len(aliases) != 1 || aliases[0].GetHashAlgo() != caspb.HashAlgo_SHA256 || aliases[0].GetHexDigest() != f.binDigest {
+		t.Fatalf("wrong digest aliases: %v", aliases)
+	}
+	if got.GetLegacySha1() != strings.Repeat("c", 40) {
+		t.Fatalf("legacy sha1 %q", got.GetLegacySha1())
+	}
+}
+
+func TestDescribeClientErrors(t *testing.T) {
+	e, f := newClientEnv(t)
+	sha256Ref := func(digest string) *caspb.ObjectRef {
+		return &caspb.ObjectRef{HashAlgo: caspb.HashAlgo_SHA256, HexDigest: digest}
+	}
+	cases := []struct {
+		name string
+		req  *repopb.DescribeClientRequest
+		code string
+	}{
+		{"unknown package", &repopb.DescribeClientRequest{Package: "nope/pkg", Instance: sha256Ref(f.pkgDigest)}, "5"},
+		{"unknown instance", &repopb.DescribeClientRequest{Package: f.pkg, Instance: sha256Ref(strings.Repeat("d", 64))}, "5"},
+		{"no instance", &repopb.DescribeClientRequest{Package: f.pkg}, "3"},
+		{"malformed digest", &repopb.DescribeClientRequest{Package: f.pkg, Instance: sha256Ref("zz")}, "3"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			resp, _ := e.call(t, "DescribeClient", prpcBinary, c.req)
+			if got := grpcCode(resp); got != c.code {
+				t.Fatalf("grpc code %q, want %q", got, c.code)
+			}
+		})
+	}
+}
+
+func TestDescribeClientForInstanceWithoutClient(t *testing.T) {
+	e := newEnv(t)
+	resp, _ := e.call(t, "DescribeClient", prpcBinary, &repopb.DescribeClientRequest{
+		Package:  testPkg,
+		Instance: &caspb.ObjectRef{HashAlgo: caspb.HashAlgo_SHA256, HexDigest: e.digest},
+	})
+	if grpcCode(resp) != "5" {
+		t.Fatalf("grpc code %q, want 5", grpcCode(resp))
+	}
+}
+
+func TestClientEndpointRedirects(t *testing.T) {
+	e, f := newClientEnv(t)
+	want := publicBase + "/files/" + f.rel
+	for _, version := range []string{
+		"git_revision:abc",
+		f.pkgDigest,
+		instanceID(t, f.pkgDigest),
+	} {
+		resp := e.getRaw(t, "/client?platform=windows-amd64&version="+url.QueryEscape(version))
+		if resp.StatusCode != http.StatusFound || resp.Header.Get("Location") != want {
+			t.Errorf("version %q: status %d, Location %q, want %q", version, resp.StatusCode, resp.Header.Get("Location"), want)
+		}
+	}
+
+	code, body := e.get(t, "/files/"+f.rel)
+	if code != 200 || body != string(f.bin) {
+		t.Fatalf("client file: status %d, body %q", code, body)
+	}
+}
+
+func TestClientEndpointErrors(t *testing.T) {
+	e, _ := newClientEnv(t)
+	cases := map[string]int{
+		"/client?platform=windows-amd64&version=git_revision:nope": http.StatusNotFound,
+		"/client?platform=linux-amd64&version=git_revision:abc":    http.StatusNotFound,
+		"/client?platform=windows-amd64":                           http.StatusBadRequest,
+		"/client?version=git_revision:abc":                         http.StatusBadRequest,
+		"/client?platform=..%2Fx&version=git_revision:abc":         http.StatusBadRequest,
+	}
+	for path, want := range cases {
+		if got := e.getRaw(t, path).StatusCode; got != want {
+			t.Errorf("GET %s: status %d, want %d", path, got, want)
+		}
+	}
+}
+
+func TestClientEndpointWithFileBase(t *testing.T) {
+	e, f := newClientEnv(t)
+	e.srv.SetFileBase("http://nexus.test/repository/pkgs/")
+	resp := e.getRaw(t, "/client?platform=windows-amd64&version=git_revision:abc")
+	want := "http://nexus.test/repository/pkgs/" + f.rel
+	if resp.StatusCode != http.StatusFound || resp.Header.Get("Location") != want {
+		t.Fatalf("status %d, Location %q, want %q", resp.StatusCode, resp.Header.Get("Location"), want)
 	}
 }
