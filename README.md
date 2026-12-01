@@ -105,6 +105,43 @@ same command again; nothing is downloaded twice.
 Upgrade the service before running the new mirror: the index now has an
 optional `client` field on instances, and older services reject unknown fields.
 
+## HTTPS
+
+Serve HTTPS with a certificate and key in PEM files:
+
+    cipd-meta-service -addr 0.0.0.0:8443 \
+      -tls-cert /etc/cipd/server.pem -tls-key /etc/cipd/server.key \
+      -nexus-index-url ... -nexus-files-url ...
+
+- TLS 1.2 or newer. In local mode `-public-url` defaults to `https://<addr>`.
+- The certificate is re-read on SIGHUP and every `-reload-interval` when its
+  files change. A replacement that cannot be loaded (a certificate that does
+  not match its key, a half-copied file) is logged and the previous
+  certificate keeps being served. The expiry date is logged at start and on
+  reload, with a warning in the last 14 days.
+- The certificate must name the host that clients use (for example
+  `cipd-proxy`) as a subject alternative name, and clients must trust the CA
+  that issued it.
+- Plain HTTP on an address other than loopback prints a warning. Use TLS in
+  the service or in a reverse proxy in front of it.
+
+For tests, `scripts/gen-dev-cert.sh` makes a private CA and a server
+certificate:
+
+    scripts/gen-dev-cert.sh ./certs cipd-proxy localhost 127.0.0.1
+
+Give `ca.pem` to the clients and keep `ca.key` offline. For production use a
+certificate from your organization's CA, which the clients usually trust
+already. Making a client trust a private CA:
+
+- Windows (cipd, PowerShell): `certutil -addstore -f Root ca.pem` in an
+  administrator shell.
+- macOS: `sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain ca.pem`
+- Linux: add it to the system store (`update-ca-certificates` or
+  `update-ca-trust`), or point `SSL_CERT_FILE` at a bundle that includes it.
+- Python tools (the `gsutil.py` replacement, `uv`) honor `SSL_CERT_FILE`; git
+  uses `http.sslCAInfo`.
+
 ## Security notes
 
 - Read-only: no registration, tags or ACL endpoints; they return Unimplemented.
