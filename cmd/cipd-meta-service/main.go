@@ -5,6 +5,7 @@ import (
 	"flag"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -15,13 +16,16 @@ import (
 	"github.com/iMu3ic/cipd-meta-service/internal/index"
 	"github.com/iMu3ic/cipd-meta-service/internal/nexus"
 	"github.com/iMu3ic/cipd-meta-service/internal/server"
+	"github.com/iMu3ic/cipd-meta-service/internal/tlsutil"
 )
 
 func main() {
 	addr := flag.String("addr", "127.0.0.1:8099", "address to listen on")
 	root := flag.String("root", ".", "store root directory with .cipd files (local mode)")
 	indexPath := flag.String("index", "", "path to index.json (local mode; default: <root>/index.json)")
-	publicURL := flag.String("public-url", "", "base URL clients use to download files in local mode (default: http://<addr>)")
+	publicURL := flag.String("public-url", "", "base URL clients use to download files in local mode (default: http(s)://<addr>)")
+	tlsCert := flag.String("tls-cert", "", "PEM certificate (chain) to serve HTTPS with; needs -tls-key")
+	tlsKey := flag.String("tls-key", "", "PEM private key for -tls-cert")
 	nexusIndexURL := flag.String("nexus-index-url", "", "Nexus raw repository with index.json (enables Nexus mode)")
 	nexusFilesURL := flag.String("nexus-files-url", "", "Nexus raw repository with package files (Nexus mode)")
 	every := flag.Duration("reload-interval", 30*time.Second, "how often to re-read the index (0 disables)")
@@ -30,8 +34,24 @@ func main() {
 	if *indexPath == "" {
 		*indexPath = filepath.Join(*root, index.FileName)
 	}
+
+	var certs *tlsutil.Reloader
+	scheme := "http"
+	if *tlsCert != "" || *tlsKey != "" {
+		if *tlsCert == "" || *tlsKey == "" {
+			log.Fatal("-tls-cert and -tls-key must be set together")
+		}
+		var err error
+		if certs, err = tlsutil.NewReloader(*tlsCert, *tlsKey); err != nil {
+			log.Fatalf("TLS certificate: %v", err)
+		}
+		scheme = "https"
+		logCertificate(certs.NotAfter())
+	} else if !isLoopbackAddr(*addr) {
+		log.Printf("warning: serving plain HTTP on %s; use -tls-cert and -tls-key, or put a TLS proxy in front", *addr)
+	}
 	if *publicURL == "" {
-		*publicURL = "http://" + *addr
+		*publicURL = scheme + "://" + *addr
 	}
 
 	srv := server.New(*root, *publicURL)
@@ -88,6 +108,16 @@ func main() {
 			if err := reload(); err != nil {
 				log.Printf("index reload failed, keeping the previous one: %v", err)
 			}
+			if certs == nil {
+				continue
+			}
+			switch changed, err := certs.Reload(); {
+			case err != nil:
+				log.Printf("TLS certificate reload failed, keeping the previous one: %v", err)
+			case changed:
+				log.Print("TLS certificate reloaded")
+				logCertificate(certs.NotAfter())
+			}
 		}
 	}()
 
@@ -98,6 +128,43 @@ func main() {
 		ReadTimeout:       30 * time.Second,
 		IdleTimeout:       2 * time.Minute,
 	}
+	if certs != nil {
+		httpSrv.TLSConfig = certs.Config()
+		log.Printf("listening on %s (https), mode: %s", *addr, mode)
+		// The certificate comes from TLSConfig, so no file names here.
+		log.Fatal(httpSrv.ListenAndServeTLS("", ""))
+	}
 	log.Printf("listening on %s, mode: %s", *addr, mode)
 	log.Fatal(httpSrv.ListenAndServe())
+}
+
+// logCertificate reports when the served certificate expires and warns when
+// that is soon.
+func logCertificate(notAfter time.Time) {
+	if notAfter.IsZero() {
+		return
+	}
+	left := time.Until(notAfter)
+	switch {
+	case left <= 0:
+		log.Printf("warning: the TLS certificate expired on %s", notAfter.Format(time.RFC3339))
+	case left < 14*24*time.Hour:
+		log.Printf("warning: the TLS certificate expires on %s", notAfter.Format(time.RFC3339))
+	default:
+		log.Printf("TLS certificate valid until %s", notAfter.Format(time.RFC3339))
+	}
+}
+
+// isLoopbackAddr reports whether a listen address only accepts connections from
+// the same machine. An empty host means all interfaces.
+func isLoopbackAddr(addr string) bool {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return false
+	}
+	if host == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }
