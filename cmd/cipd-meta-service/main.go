@@ -2,8 +2,10 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
+	"io/fs"
 	"log"
 	"net"
 	"net/http"
@@ -13,9 +15,11 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/iMu3ic/cipd-meta-service/internal/gcs"
 	"github.com/iMu3ic/cipd-meta-service/internal/index"
 	"github.com/iMu3ic/cipd-meta-service/internal/nexus"
 	"github.com/iMu3ic/cipd-meta-service/internal/server"
+	"github.com/iMu3ic/cipd-meta-service/internal/storage"
 	"github.com/iMu3ic/cipd-meta-service/internal/tlsutil"
 )
 
@@ -28,6 +32,7 @@ func main() {
 	tlsKey := flag.String("tls-key", "", "PEM private key for -tls-cert")
 	nexusIndexURL := flag.String("nexus-index-url", "", "Nexus raw repository with index.json (enables Nexus mode)")
 	nexusFilesURL := flag.String("nexus-files-url", "", "Nexus raw repository with package files (Nexus mode)")
+	nexusGCSBlobsURL := flag.String("nexus-gcs-blobs-url", "", "Nexus raw repository with the content of mirrored GCS objects (default: read it from -root)")
 	every := flag.Duration("reload-interval", 30*time.Second, "how often to re-read the index (0 disables)")
 	flag.Parse()
 
@@ -59,15 +64,16 @@ func main() {
 		return index.Load(*indexPath)
 	}
 	mode := "local, index " + *indexPath
+	var indexStore *nexus.Client
 	if *nexusIndexURL != "" || *nexusFilesURL != "" {
 		if *nexusIndexURL == "" || *nexusFilesURL == "" {
 			log.Fatal("-nexus-index-url and -nexus-files-url must be set together")
 		}
 		// Read-only credentials; the service never writes to Nexus.
-		indexes := nexus.New(*nexusIndexURL, os.Getenv("NEXUS_USER"), os.Getenv("NEXUS_PASSWORD"))
+		indexStore = nexus.New(*nexusIndexURL, os.Getenv("NEXUS_USER"), os.Getenv("NEXUS_PASSWORD"))
 		srv.SetFileBase(*nexusFilesURL)
 		loadIndex = func(ctx context.Context) (*index.Index, error) {
-			rc, err := indexes.Get(ctx, index.FileName)
+			rc, err := indexStore.Get(ctx, index.FileName)
 			if err != nil {
 				return nil, err
 			}
@@ -91,6 +97,42 @@ func main() {
 		log.Fatal(err)
 	}
 
+	// The GCS part is optional: without gcs-manifest.json the service does not
+	// answer GCS requests.
+	if *nexusGCSBlobsURL != "" {
+		srv.SetGCSBlobBase(*nexusGCSBlobsURL, os.Getenv("NEXUS_USER"), os.Getenv("NEXUS_PASSWORD"))
+	}
+	loadManifest := func(context.Context) (*gcs.Manifest, error) {
+		return gcs.Load(filepath.Join(*root, gcs.ManifestFileName))
+	}
+	if indexStore != nil {
+		loadManifest = func(ctx context.Context) (*gcs.Manifest, error) {
+			rc, err := indexStore.Get(ctx, gcs.ManifestFileName)
+			if err != nil {
+				return nil, err
+			}
+			defer rc.Close()
+			return gcs.Parse(rc)
+		}
+	}
+	reloadGCS := func() error {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+		defer cancel()
+		m, err := loadManifest(ctx)
+		switch {
+		case err == nil:
+			srv.ApplyGCS(m)
+		case errors.Is(err, fs.ErrNotExist) || errors.Is(err, storage.ErrNotFound):
+			srv.ApplyGCS(nil)
+		default:
+			return fmt.Errorf("loading the GCS manifest: %w", err)
+		}
+		return nil
+	}
+	if err := reloadGCS(); err != nil {
+		log.Fatal(err)
+	}
+
 	hup := make(chan os.Signal, 1)
 	signal.Notify(hup, syscall.SIGHUP)
 	var tick <-chan time.Time
@@ -107,6 +149,9 @@ func main() {
 			}
 			if err := reload(); err != nil {
 				log.Printf("index reload failed, keeping the previous one: %v", err)
+			}
+			if err := reloadGCS(); err != nil {
+				log.Printf("GCS manifest reload failed, keeping the previous one: %v", err)
 			}
 			if certs == nil {
 				continue
