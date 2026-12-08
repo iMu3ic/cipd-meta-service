@@ -186,18 +186,27 @@ error. Without `#generation` the live version is mirrored and becomes the live
 one of the manifest; with it the manifest's live version is kept, unless the
 object has none yet.
 
-Point gsutil at the service with a boto configuration (`BOTO_CONFIG=...`):
+Point gsutil at the service with a boto configuration (`BOTO_CONFIG=...`). The
+service must serve HTTPS: tested with gsutil 5.35, a boto file that names an
+HTTPS service downloads the file, while one that names a plain HTTP service
+makes gsutil wait and retry, probably because it starts a TLS handshake with
+a port that speaks HTTP. `is_secure = False` is not an alternative. gsutil also
+needs the CA of the service's certificate:
 
     [Credentials]
     gs_json_host = cipd-proxy
     gs_json_port = 8443
 
     [Boto]
+    ca_certificates_file = /etc/ssl/corp-ca.pem
     https_validate_certificates = True
 
-This is the setting as I understand gsutil's documentation: check on a real run
-that gsutil connects to the service (the service logs `GCS metadata` and
-`GCS media` lines). A request for an object that is not mirrored is logged as
+The host must be one of the certificate's names (see "HTTPS" above).
+`BOTO_CONFIG` is inherited by every gsutil that depot_tools starts, including
+the one in the checkout's own `src/third_party/depot_tools`, so depot_tools needs
+no patch for this: set the variable in the build environment. The service logs
+`GCS metadata` and `GCS media` lines for each request, which shows that gsutil
+really talks to it. A request for an object that is not mirrored is logged as
 `MISSING-GCS <bucket>/<object>[#<generation>]`:
 
     grep MISSING-GCS service.log | sed 's/.*MISSING-GCS //' | sort -u > gcs-missing.txt
