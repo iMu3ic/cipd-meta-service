@@ -96,7 +96,9 @@ func decodeObject(t *testing.T, body string) map[string]any {
 	return m
 }
 
-func objectPath(name string) string { return "/storage/v1/b/" + gcsBucket + "/o/" + url.PathEscape(name) }
+func objectPath(name string) string {
+	return "/storage/v1/b/" + gcsBucket + "/o/" + url.PathEscape(name)
+}
 
 // This is the request gsutil 5.35 sends first, as captured from a real run.
 const gsutilFields = "etag,generation,contentType,customerEncryption,size,mediaLink,name,crc32c,contentEncoding,md5Hash"
