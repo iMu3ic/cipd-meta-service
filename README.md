@@ -142,6 +142,79 @@ already. Making a client trust a private CA:
 - Python tools (the `gsutil.py` replacement, `uv`) honor `SSL_CERT_FILE`; git
   uses `http.sslCAInfo`.
 
+## Google Cloud Storage objects
+
+Build tools also read files from Google Cloud Storage: `gsutil` (through
+depot_tools' `download_from_google_storage` and gclient's `dep_type: gcs`
+dependencies) and scripts that fetch URLs such as
+`https://storage.googleapis.com/chromium-browser-clang/Win/clang-....tar.xz`.
+The service can answer these requests from a mirror, so the build needs
+neither Google nor an internet-facing proxy.
+
+What gsutil asks (captured from gsutil 5.35 reading a public object):
+
+    GET /storage/v1/b/<bucket>/o/<object>?alt=json&fields=etag,generation,contentType,
+        customerEncryption,size,mediaLink,name,crc32c,contentEncoding,md5Hash&key=...&projection=noAcl
+    GET /download/storage/v1/b/<bucket>/o/<object>?generation=<N>&alt=media&key=...   (with a Range header)
+
+The service answers these from a manifest (`gcs-manifest.json`): `generation`,
+`alt`, `fields` and `projection` are honored, `key` is ignored. It also answers
+object listing, bucket metadata, and the plain `GET /<bucket>/<object>` form,
+which is what clang's `update.py` uses. gsutil checks the MD5 and CRC-32C from
+the metadata against the bytes it receives, so the manifest stores the real
+ones.
+
+The content is stored in a blob store by SHA-256 (`cas/ab/<sha256>`), either
+under `-root` or in a Nexus raw repository (`-nexus-gcs-blobs-url`; the
+service streams the bytes from it and passes `Range` on, so clients only talk to
+the service). Without `gcs-manifest.json` the GCS part is off.
+
+`gcs-mirror` fills it, in the sync zone:
+
+    # objects pinned by generation (gclient dep_type: gcs) or live ones
+    gcs-mirror -object chromium-webrtc-resources/b754f9f190aaa0117e54a7a133249c3153fa85ce \
+      -store-dir ./store
+    gcs-mirror -list gcs-objects.txt \
+      -nexus-blobs-url https://nexus.example/repository/gcs-blobs \
+      -nexus-index-url https://nexus.example/repository/cipd-index
+
+A list has one `bucket/object[#generation] [sha256=HEX] [size=N]` per line. The
+expected SHA-256 and size (from a DEPS `gcs` entry) are checked. The download is
+checked against the source's size, MD5 and CRC-32C; nothing is written when
+they differ. A generation that is already mirrored with other content is an
+error. Without `#generation` the live version is mirrored and becomes the live
+one of the manifest; with it the manifest's live version is kept, unless the
+object has none yet.
+
+Point gsutil at the service with a boto configuration (`BOTO_CONFIG=...`). The
+service must serve HTTPS: tested with gsutil 5.35, a boto file that names an
+HTTPS service downloads the file, while one that names a plain HTTP service
+makes gsutil wait and retry, probably because it starts a TLS handshake with
+a port that speaks HTTP. `is_secure = False` is not an alternative. gsutil also
+needs the CA of the service's certificate:
+
+    [Credentials]
+    gs_json_host = cipd-proxy
+    gs_json_port = 8443
+
+    [Boto]
+    ca_certificates_file = /etc/ssl/corp-ca.pem
+    https_validate_certificates = True
+
+The host must be one of the certificate's names (see "HTTPS" above).
+`BOTO_CONFIG` is inherited by every gsutil that depot_tools starts, including
+the one in the checkout's own `src/third_party/depot_tools`, so depot_tools needs
+no patch for this: set the variable in the build environment. The service logs
+`GCS metadata` and `GCS media` lines for each request, which shows that gsutil
+really talks to it. A request for an object that is not mirrored is logged as
+`MISSING-GCS <bucket>/<object>[#<generation>]`:
+
+    grep MISSING-GCS service.log | sed 's/.*MISSING-GCS //' | sort -u > gcs-missing.txt
+    gcs-mirror -list gcs-missing.txt ...
+
+Limits: objects stored gzip-compressed at the source fail the hash check; there
+is no paging in listings; only anonymous reads are served.
+
 ## Security notes
 
 - Read-only: no registration, tags or ACL endpoints; they return Unimplemented.

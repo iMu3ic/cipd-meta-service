@@ -15,6 +15,7 @@ import (
 	"go.chromium.org/luci/cipd/api/cipd/v1/caspb"
 	"go.chromium.org/luci/cipd/api/cipd/v1/repopb"
 
+	"github.com/iMu3ic/cipd-meta-service/internal/gcs"
 	"github.com/iMu3ic/cipd-meta-service/internal/index"
 	"github.com/iMu3ic/cipd-meta-service/internal/prpc"
 )
@@ -36,6 +37,11 @@ type Server struct {
 	// package files (a Nexus repository). Clients then download from it
 	// directly and this server does not serve files itself.
 	fileBase atomic.Pointer[string]
+
+	// gcs is the manifest of mirrored GCS objects (nil: the GCS API is off),
+	// and gcsBlobs says where their bytes are read from.
+	gcs      atomic.Pointer[gcs.Manifest]
+	gcsBlobs atomic.Pointer[blobSource]
 }
 
 func New(root, publicURL string) *Server {
@@ -81,7 +87,12 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /prpc/cipd.Repository/DescribeClient", s.describeClient)
 	mux.HandleFunc("GET /client", s.clientBinary)
 	mux.HandleFunc("GET /files/", s.serveFile)
+	mux.HandleFunc("GET "+gcsJSONPrefix, s.gcsJSON)
+	mux.HandleFunc("GET "+gcsDownloadPrefix, s.gcsDownload)
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		if s.serveXML(w, r) {
+			return
+		}
 		log.Printf("unhandled: %s %s", r.Method, r.URL.Path)
 		prpc.WriteError(w, prpc.CodeUnimplemented, "not implemented")
 	})
