@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io/fs"
 	"log"
+	"log/slog"
 	"net"
 	"net/http"
 	"os"
@@ -24,6 +25,9 @@ import (
 )
 
 func main() {
+	// JSON logs are machine-readable and preserve compatibility with the
+	// existing MISSING / MISSING-GCS lines consumed by mirror scripts.
+	slog.SetDefault(slog.New(slog.NewJSONHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo})))
 	addr := flag.String("addr", "127.0.0.1:8099", "address to listen on")
 	root := flag.String("root", ".", "store root directory with .cipd files (local mode)")
 	indexPath := flag.String("index", "", "path to index.json (local mode; default: <root>/index.json)")
@@ -34,6 +38,8 @@ func main() {
 	nexusFilesURL := flag.String("nexus-files-url", "", "Nexus raw repository with package files (Nexus mode)")
 	nexusGCSBlobsURL := flag.String("nexus-gcs-blobs-url", "", "Nexus raw repository with the content of mirrored GCS objects (default: read it from -root)")
 	every := flag.Duration("reload-interval", 30*time.Second, "how often to re-read the index (0 disables)")
+	mirrorWorkerURL := flag.String("mirror-worker-url", "", "on-demand mirror worker URL (disabled when empty)")
+	mirrorWorkerToken := flag.String("mirror-worker-token", os.Getenv("CIPD_MIRROR_WORKER_TOKEN"), "bearer token for mirror worker (or CIPD_MIRROR_WORKER_TOKEN)")
 	flag.Parse()
 
 	if *indexPath == "" {
@@ -91,14 +97,25 @@ func main() {
 			return fmt.Errorf("loading index: %w", err)
 		}
 		srv.Apply(idx)
+		slog.Info("index_reloaded", "packages", len(idx.Packages))
 		return nil
 	}
+	if *mirrorWorkerURL != "" {
+		if *mirrorWorkerToken == "" {
+			log.Fatal("-mirror-worker-token or CIPD_MIRROR_WORKER_TOKEN is required when auto-mirroring is enabled")
+		}
+		srv.SetAutoMirror(*mirrorWorkerURL, *mirrorWorkerToken, reload)
+		slog.Info("auto_mirroring_enabled", "worker_url", *mirrorWorkerURL)
+	} else {
+		slog.Info("auto_mirroring_disabled")
+	}
 	if err := reload(); err != nil {
+		slog.Error("initial_index_load_failed", "error", err)
 		log.Fatal(err)
 	}
 
-	// The GCS part is optional: without gcs-manifest.json the service does not
-	// answer GCS requests.
+	// The GCS part is optional. If auto-mirroring is enabled, a missing or
+	// absent manifest can be populated on demand by the separate worker.
 	if *nexusGCSBlobsURL != "" {
 		srv.SetGCSBlobBase(*nexusGCSBlobsURL, os.Getenv("NEXUS_USER"), os.Getenv("NEXUS_PASSWORD"))
 	}
@@ -129,6 +146,12 @@ func main() {
 		}
 		return nil
 	}
+	if *mirrorWorkerURL != "" {
+		srv.SetAutoGCSMirror(*mirrorWorkerURL, *mirrorWorkerToken, reloadGCS)
+		slog.Info("auto_gcs_mirroring_enabled", "worker_url", *mirrorWorkerURL)
+	} else {
+		slog.Info("auto_gcs_mirroring_disabled")
+	}
 	if err := reloadGCS(); err != nil {
 		log.Fatal(err)
 	}
@@ -151,7 +174,7 @@ func main() {
 				log.Printf("index reload failed, keeping the previous one: %v", err)
 			}
 			if err := reloadGCS(); err != nil {
-				log.Printf("GCS manifest reload failed, keeping the previous one: %v", err)
+				slog.Error("gcs_manifest_reload_failed", "keeping_previous", true, "error", err)
 			}
 			if certs == nil {
 				continue

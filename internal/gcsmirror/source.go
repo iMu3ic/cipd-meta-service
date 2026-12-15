@@ -49,14 +49,15 @@ func objectURL(prefix, base, bucket, name string) string {
 }
 
 type metadataResponse struct {
-	Name        string            `json:"name"`
-	Bucket      string            `json:"bucket"`
-	Generation  string            `json:"generation"`
-	Size        string            `json:"size"`
-	MD5Hash     string            `json:"md5Hash"`
-	CRC32C      string            `json:"crc32c"`
-	ContentType string            `json:"contentType"`
-	Metadata    map[string]string `json:"metadata"`
+	Name           string            `json:"name"`
+	Bucket         string            `json:"bucket"`
+	Generation     string            `json:"generation"`
+	Metageneration string            `json:"metageneration"`
+	Size           string            `json:"size"`
+	MD5Hash        string            `json:"md5Hash"`
+	CRC32C         string            `json:"crc32c"`
+	ContentType    string            `json:"contentType"`
+	Metadata       map[string]string `json:"metadata"`
 }
 
 // Metadata implements Source.
@@ -64,7 +65,7 @@ func (s *HTTPSource) Metadata(ctx context.Context, bucket, name, generation stri
 	q := url.Values{}
 	q.Set("alt", "json")
 	q.Set("projection", "noAcl")
-	q.Set("fields", "name,bucket,generation,size,md5Hash,crc32c,contentType,metadata")
+	q.Set("fields", "name,bucket,generation,metageneration,size,md5Hash,crc32c,contentType,metadata")
 	if generation != "" {
 		q.Set("generation", generation)
 	}
@@ -89,14 +90,15 @@ func (s *HTTPSource) Metadata(ctx context.Context, bucket, name, generation stri
 		return nil, fmt.Errorf("invalid size %q in the metadata", m.Size)
 	}
 	return &Meta{
-		Bucket:      m.Bucket,
-		Name:        m.Name,
-		Generation:  m.Generation,
-		Size:        size,
-		MD5Hash:     m.MD5Hash,
-		CRC32C:      m.CRC32C,
-		ContentType: m.ContentType,
-		Metadata:    m.Metadata,
+		Bucket:         m.Bucket,
+		Name:           m.Name,
+		Generation:     m.Generation,
+		Metageneration: m.Metageneration,
+		Size:           size,
+		MD5Hash:        m.MD5Hash,
+		CRC32C:         m.CRC32C,
+		ContentType:    m.ContentType,
+		Metadata:       m.Metadata,
 	}, nil
 }
 

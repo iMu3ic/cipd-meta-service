@@ -36,6 +36,9 @@ type fakeSource struct {
 	corrupt bool
 	// answerGeneration, if set, is what Metadata reports whatever is asked.
 	answerGeneration string
+	metageneration   string
+	contentType      string
+	metadata         map[string]string
 }
 
 func (f *fakeSource) find(bucket, name, generation string) (fakeGeneration, bool) {
@@ -61,14 +64,24 @@ func (f *fakeSource) Metadata(_ context.Context, bucket, name, generation string
 	}
 	_, md5, crc := gcs.Hashes([]byte(g.content))
 	meta := &Meta{
-		Bucket:      bucket,
-		Name:        name,
-		Generation:  g.generation,
-		Size:        int64(len(g.content)),
-		MD5Hash:     md5,
-		CRC32C:      crc,
-		ContentType: "application/x-test",
-		Metadata:    map[string]string{"executable": "1"},
+		Bucket:         bucket,
+		Name:           name,
+		Generation:     g.generation,
+		Metageneration: f.metageneration,
+		Size:           int64(len(g.content)),
+		MD5Hash:        md5,
+		CRC32C:         crc,
+		ContentType:    "application/x-test",
+		Metadata:       map[string]string{"executable": "1"},
+	}
+	if meta.Metageneration == "" {
+		meta.Metageneration = "1"
+	}
+	if f.contentType != "" {
+		meta.ContentType = f.contentType
+	}
+	if f.metadata != nil {
+		meta.Metadata = cloneMetadata(f.metadata)
 	}
 	if f.answerGeneration != "" {
 		meta.Generation = f.answerGeneration
@@ -414,7 +427,7 @@ func TestHTTPSource(t *testing.T) {
 		switch r.URL.EscapedPath() {
 		case "/storage/v1/b/bucket-a/o/dir%2Fa%20b.bin":
 			metaQuery = r.URL.RawQuery
-			_, _ = io.WriteString(w, `{"name":"dir/a b.bin","bucket":"bucket-a","generation":"5","size":"3","md5Hash":"x","crc32c":"y","contentType":"x/y","metadata":{"executable":"1"}}`)
+			_, _ = io.WriteString(w, `{"name":"dir/a b.bin","bucket":"bucket-a","generation":"5","metageneration":"9","size":"3","md5Hash":"x","crc32c":"y","contentType":"x/y","metadata":{"executable":"1"}}`)
 		case "/download/storage/v1/b/bucket-a/o/dir%2Fa%20b.bin":
 			downloadQuery = r.URL.RawQuery
 			_, _ = io.WriteString(w, "abc")
@@ -433,25 +446,29 @@ func TestHTTPSource(t *testing.T) {
 		t.Fatal(err)
 	}
 	mu.Lock()
-	defer mu.Unlock()
-	if meta.Generation != "5" || meta.Size != 3 || meta.MD5Hash != "x" || meta.CRC32C != "y" || meta.ContentType != "x/y" || meta.Metadata["executable"] != "1" {
+	gotMetaQuery, gotAcceptEncoding := metaQuery, acceptEncoding
+	mu.Unlock()
+	if meta.Generation != "5" || meta.Metageneration != "9" || meta.Size != 3 || meta.MD5Hash != "x" || meta.CRC32C != "y" || meta.ContentType != "x/y" || meta.Metadata["executable"] != "1" {
 		t.Fatalf("unexpected metadata %+v", meta)
 	}
-	for _, want := range []string{"generation=5", "alt=json", "md5Hash", "crc32c"} {
-		if !strings.Contains(metaQuery, want) {
-			t.Errorf("metadata query %q lacks %q", metaQuery, want)
+	for _, want := range []string{"generation=5", "alt=json", "metageneration", "md5Hash", "crc32c"} {
+		if !strings.Contains(gotMetaQuery, want) {
+			t.Errorf("metadata query %q lacks %q", gotMetaQuery, want)
 		}
 	}
-	if acceptEncoding != "identity" {
-		t.Errorf("Accept-Encoding %q, want identity", acceptEncoding)
+	if gotAcceptEncoding != "identity" {
+		t.Errorf("Accept-Encoding %q, want identity", gotAcceptEncoding)
 	}
 
 	var sb strings.Builder
 	if err := src.Download(ctx, "bucket-a", "dir/a b.bin", "5", &sb); err != nil || sb.String() != "abc" {
 		t.Fatalf("download: %q, %v", sb.String(), err)
 	}
-	if _, downloadSeen, _ := seen(); !strings.Contains(downloadSeen, "alt=media") || !strings.Contains(downloadSeen, "generation=5") {
-		t.Errorf("download query %q", downloadSeen)
+	mu.Lock()
+	gotDownloadQuery := downloadQuery
+	mu.Unlock()
+	if !strings.Contains(gotDownloadQuery, "alt=media") || !strings.Contains(gotDownloadQuery, "generation=5") {
+		t.Errorf("download query %q", gotDownloadQuery)
 	}
 
 	if _, err := src.Metadata(ctx, "bucket-a", "missing", ""); !errors.Is(err, ErrSourceNotFound) {
@@ -462,5 +479,30 @@ func TestHTTPSource(t *testing.T) {
 	}
 	if _, err := src.Metadata(ctx, "bucket-a", "broken", ""); err == nil || !strings.Contains(err.Error(), "500") {
 		t.Fatalf("got %v, want a 500 error", err)
+	}
+}
+
+func TestMetagenerationRefreshUpdatesManifestWithoutDownloadingAgain(t *testing.T) {
+	f := newFixture(t, oneObject(fakeGeneration{"100", "v1"}))
+	f.mustRun(Request{Generation: "100"})
+	if f.src.downloads != 1 {
+		t.Fatalf("downloads=%d, want 1", f.src.downloads)
+	}
+	f.src.metageneration = "2"
+	f.src.contentType = "application/x-updated"
+	f.src.metadata = map[string]string{"executable": "0", "revision": "2"}
+	res := f.mustRun(Request{Generation: "100"})
+	if !res.MetadataChanged || res.NewObject || res.Uploaded {
+		t.Fatalf("unexpected result: %+v", res)
+	}
+	if f.src.downloads != 1 {
+		t.Fatalf("metadata refresh downloaded bytes again: downloads=%d", f.src.downloads)
+	}
+	obj, err := f.manifest().Find(bucket, name, "100")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if obj.Metageneration != "2" || obj.ContentType != "application/x-updated" || obj.Metadata["revision"] != "2" || obj.Metadata["executable"] != "0" {
+		t.Fatalf("metadata not refreshed: %+v", obj)
 	}
 }

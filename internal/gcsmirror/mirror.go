@@ -27,14 +27,15 @@ const snapshotDir = "snapshots"
 
 // Meta is what the source says about one generation of an object.
 type Meta struct {
-	Bucket      string
-	Name        string
-	Generation  string
-	Size        int64
-	MD5Hash     string
-	CRC32C      string
-	ContentType string
-	Metadata    map[string]string
+	Bucket         string
+	Name           string
+	Generation     string
+	Metageneration string
+	Size           int64
+	MD5Hash        string
+	CRC32C         string
+	ContentType    string
+	Metadata       map[string]string
 }
 
 // Source is where objects come from, normally Google Cloud Storage.
@@ -82,11 +83,12 @@ type Result struct {
 	// Uploaded is true if a new blob was written.
 	Uploaded bool
 	// LiveChanged is true if the live generation of the object changes.
-	LiveChanged bool
+	LiveChanged     bool
+	MetadataChanged bool
 }
 
 // Changed reports whether the manifest changes.
-func (r *Result) Changed() bool { return r.NewObject || r.LiveChanged }
+func (r *Result) Changed() bool { return r.NewObject || r.LiveChanged || r.MetadataChanged }
 
 func (m *Mirror) now() time.Time {
 	if m.Now != nil {
@@ -140,8 +142,14 @@ func (m *Mirror) Run(ctx context.Context, req Request) (*Result, error) {
 	existing, err := manifest.Find(req.Bucket, req.Name, meta.Generation)
 	switch {
 	case err == nil:
-		if existing.Size != meta.Size || (meta.MD5Hash != "" && existing.MD5Hash != meta.MD5Hash) {
+		if existing.Size != meta.Size || (meta.MD5Hash != "" && existing.MD5Hash != meta.MD5Hash) || (meta.CRC32C != "" && existing.CRC32C != meta.CRC32C) {
 			return nil, fmt.Errorf("%w: %s/%s generation %s differs from what the manifest has", gcs.ErrConflict, req.Bucket, req.Name, meta.Generation)
+		}
+		res.MetadataChanged = existing.Metageneration != meta.Metageneration || existing.ContentType != meta.ContentType || !equalMetadata(existing.Metadata, meta.Metadata)
+		if res.MetadataChanged {
+			existing.Metageneration = meta.Metageneration
+			existing.ContentType = meta.ContentType
+			existing.Metadata = cloneMetadata(meta.Metadata)
 		}
 	case errors.Is(err, gcs.ErrNotFound):
 		existing = nil
@@ -181,6 +189,29 @@ func (m *Mirror) Run(ctx context.Context, req Request) (*Result, error) {
 	return res, nil
 }
 
+func equalMetadata(a, b map[string]string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for k, v := range a {
+		if b[k] != v {
+			return false
+		}
+	}
+	return true
+}
+
+func cloneMetadata(in map[string]string) map[string]string {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(in))
+	for k, v := range in {
+		out[k] = v
+	}
+	return out
+}
+
 // fetch downloads one generation, checks it against what the source and the
 // request say, stores the blob and returns the manifest entry.
 func (m *Mirror) fetch(ctx context.Context, req Request, meta *Meta) (*gcs.Object, bool, error) {
@@ -215,16 +246,17 @@ func (m *Mirror) fetch(ctx context.Context, req Request, meta *Meta) (*gcs.Objec
 		return nil, false, err
 	}
 	return &gcs.Object{
-		Bucket:      req.Bucket,
-		Name:        req.Name,
-		Generation:  meta.Generation,
-		Size:        h.Size(),
-		SHA256:      h.SHA256(),
-		MD5Hash:     h.MD5(),
-		CRC32C:      h.CRC32C(),
-		ContentType: meta.ContentType,
-		Metadata:    meta.Metadata,
-		File:        rel,
+		Bucket:         req.Bucket,
+		Name:           req.Name,
+		Generation:     meta.Generation,
+		Metageneration: meta.Metageneration,
+		Size:           h.Size(),
+		SHA256:         h.SHA256(),
+		MD5Hash:        h.MD5(),
+		CRC32C:         h.CRC32C(),
+		ContentType:    meta.ContentType,
+		Metadata:       meta.Metadata,
+		File:           rel,
 	}, uploaded, nil
 }
 

@@ -6,10 +6,12 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -22,6 +24,8 @@ import (
 // uses to read public objects, and the plain HTTP form (GET /<bucket>/<object>)
 // that scripts such as clang's update.py use. The answers come from the
 // manifest of mirrored objects; the bytes come from a blob store.
+
+var gcsBucketNameRE = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{1,220}[a-z0-9]$`)
 
 const (
 	gcsJSONPrefix     = "/storage/v1/b/"
@@ -80,15 +84,19 @@ func splitPath(r *http.Request, prefix string) (bucket, rest string) {
 // gcsJSON serves GET and HEAD /storage/v1/b/...
 func (s *Server) gcsJSON(w http.ResponseWriter, r *http.Request) {
 	m := s.gcs.Load()
-	if m == nil {
-		writeGCSError(w, http.StatusNotFound, "notFound", "no GCS mirror is configured")
-		return
-	}
 	bucket, rest := splitPath(r, gcsJSONPrefix)
 	switch {
 	case rest == "":
+		if m == nil {
+			writeGCSError(w, http.StatusNotFound, "notFound", "no GCS mirror is configured")
+			return
+		}
 		s.gcsBucket(w, r, m, bucket)
 	case rest == "o":
+		if m == nil {
+			writeGCSError(w, http.StatusNotFound, "notFound", "no GCS mirror is configured")
+			return
+		}
 		s.gcsList(w, r, m, bucket)
 	case strings.HasPrefix(rest, "o/"):
 		name, err := url.PathUnescape(rest[len("o/"):])
@@ -106,10 +114,6 @@ func (s *Server) gcsJSON(w http.ResponseWriter, r *http.Request) {
 // gcsDownload serves GET /download/storage/v1/b/<bucket>/o/<object>.
 func (s *Server) gcsDownload(w http.ResponseWriter, r *http.Request) {
 	m := s.gcs.Load()
-	if m == nil {
-		writeGCSError(w, http.StatusNotFound, "notFound", "no GCS mirror is configured")
-		return
-	}
 	bucket, rest := splitPath(r, gcsDownloadPrefix)
 	escaped, ok := strings.CutPrefix(rest, "o/")
 	name, err := url.PathUnescape(escaped)
@@ -117,7 +121,7 @@ func (s *Server) gcsDownload(w http.ResponseWriter, r *http.Request) {
 		writeGCSError(w, http.StatusBadRequest, "invalid", "malformed object name")
 		return
 	}
-	obj, found := s.findObject(w, m, bucket, name, r.URL.Query().Get("generation"))
+	obj, found := s.findObject(w, r, m, bucket, name, r.URL.Query().Get("generation"))
 	if !found {
 		return
 	}
@@ -125,12 +129,23 @@ func (s *Server) gcsDownload(w http.ResponseWriter, r *http.Request) {
 }
 
 // findObject looks an object up, and answers a miss itself.
-func (s *Server) findObject(w http.ResponseWriter, m *gcs.Manifest, bucket, name, generation string) (*gcs.Object, bool) {
+func (s *Server) findObject(w http.ResponseWriter, r *http.Request, m *gcs.Manifest, bucket, name, generation string) (*gcs.Object, bool) {
+	if m == nil {
+		m = &gcs.Manifest{}
+	}
 	obj, err := m.Find(bucket, name, generation)
 	if err == nil {
 		return obj, true
 	}
 	if errors.Is(err, gcs.ErrNotFound) {
+		if s.mirrorMissingGCS(r, bucket, name, generation) {
+			if refreshed := s.gcs.Load(); refreshed != nil {
+				if obj, retryErr := refreshed.Find(bucket, name, generation); retryErr == nil {
+					return obj, true
+				}
+			}
+		}
+		slog.Warn("gcs_object_missing", "bucket", bucket, "object", name, "generation", generation, "reason", "object_not_in_manifest")
 		if !strings.ContainsAny(bucket+name+generation, " \t\r\n") {
 			// One line per miss, in the format of gcs-mirror -list:
 			// grep MISSING-GCS service.log | sed 's/.*MISSING-GCS //' | sort -u
@@ -143,7 +158,7 @@ func (s *Server) findObject(w http.ResponseWriter, m *gcs.Manifest, bucket, name
 		writeGCSError(w, http.StatusNotFound, "notFound", fmt.Sprintf("No such object: %s/%s", bucket, name))
 		return nil, false
 	}
-	log.Printf("internal error: %v", err)
+	slog.Error("gcs_manifest_lookup_failed", "bucket", bucket, "object", name, "generation", generation, "error", err)
 	writeGCSError(w, http.StatusInternalServerError, "internalError", "internal error")
 	return nil, false
 }
@@ -153,7 +168,7 @@ func (s *Server) gcsObject(w http.ResponseWriter, r *http.Request, m *gcs.Manife
 	switch alt := q.Get("alt"); alt {
 	case "", "json":
 	case "media":
-		obj, found := s.findObject(w, m, bucket, name, q.Get("generation"))
+		obj, found := s.findObject(w, r, m, bucket, name, q.Get("generation"))
 		if found {
 			s.serveMedia(w, r, obj)
 		}
@@ -162,7 +177,7 @@ func (s *Server) gcsObject(w http.ResponseWriter, r *http.Request, m *gcs.Manife
 		writeGCSError(w, http.StatusBadRequest, "invalid", "unsupported alt value "+alt)
 		return
 	}
-	obj, found := s.findObject(w, m, bucket, name, q.Get("generation"))
+	obj, found := s.findObject(w, r, m, bucket, name, q.Get("generation"))
 	if !found {
 		return
 	}
@@ -238,6 +253,10 @@ func objectResource(base string, o *gcs.Object) map[string]any {
 	if contentType == "" {
 		contentType = "application/octet-stream"
 	}
+	metageneration := o.Metageneration
+	if metageneration == "" {
+		metageneration = "1"
+	}
 	res := map[string]any{
 		"kind":           "storage#object",
 		"id":             o.Bucket + "/" + o.Name + "/" + o.Generation,
@@ -246,7 +265,7 @@ func objectResource(base string, o *gcs.Object) map[string]any {
 		"name":           o.Name,
 		"bucket":         o.Bucket,
 		"generation":     o.Generation,
-		"metageneration": "1",
+		"metageneration": metageneration,
 		"contentType":    contentType,
 		"size":           strconv.FormatInt(o.Size, 10),
 		"md5Hash":        o.MD5Hash,
@@ -275,7 +294,11 @@ func (s *Server) serveMedia(w http.ResponseWriter, r *http.Request, o *gcs.Objec
 	h.Set("Accept-Ranges", "bytes")
 	h.Set("ETag", `"`+o.ETag()+`"`)
 	h.Set("X-Goog-Generation", o.Generation)
-	h.Set("X-Goog-Metageneration", "1")
+	metageneration := o.Metageneration
+	if metageneration == "" {
+		metageneration = "1"
+	}
+	h.Set("X-Goog-Metageneration", metageneration)
 	h.Set("X-Goog-Hash", "crc32c="+o.CRC32C+",md5="+o.MD5Hash)
 	h.Set("X-Goog-Stored-Content-Length", strconv.FormatInt(o.Size, 10))
 	h.Set("X-Goog-Stored-Content-Encoding", "identity")
@@ -353,23 +376,19 @@ func (s *Server) serveXML(w http.ResponseWriter, r *http.Request) bool {
 		return false
 	}
 	m := s.gcs.Load()
-	if m == nil {
+	bucket, escaped, ok := strings.Cut(strings.TrimPrefix(r.URL.EscapedPath(), "/"), "/")
+	if !ok || escaped == "" || (!gcsBucketNameRE.MatchString(bucket)) {
 		return false
 	}
-	bucket, escaped, ok := strings.Cut(strings.TrimPrefix(r.URL.EscapedPath(), "/"), "/")
-	if !ok || escaped == "" || !m.HasBucket(bucket) {
+	if (m == nil || !m.HasBucket(bucket)) && s.autoGCSMirror.Load() == nil {
 		return false
 	}
 	name, err := url.PathUnescape(escaped)
 	if err != nil {
 		return false
 	}
-	obj, err := m.Find(bucket, name, r.URL.Query().Get("generation"))
-	if err != nil {
-		if errors.Is(err, gcs.ErrNotFound) && !strings.ContainsAny(bucket+name, " \t\r\n") {
-			log.Printf("MISSING-GCS %s/%s", bucket, name)
-		}
-		http.NotFound(w, r)
+	obj, found := s.findObject(w, r, m, bucket, name, r.URL.Query().Get("generation"))
+	if !found {
 		return true
 	}
 	s.serveMedia(w, r, obj)

@@ -46,8 +46,9 @@ type Object struct {
 	Bucket string `json:"bucket"`
 	Name   string `json:"name"`
 	// Generation is a decimal number kept as a string, as in the GCS API.
-	Generation string `json:"generation"`
-	Size       int64  `json:"size"`
+	Generation     string `json:"generation"`
+	Metageneration string `json:"metageneration,omitempty"`
+	Size           int64  `json:"size"`
 	// SHA256 is the hex digest of the content; it names the blob in the store.
 	SHA256 string `json:"sha256"`
 	// MD5Hash and CRC32C are base64, in the form the GCS API uses. CRC32C is
@@ -156,6 +157,8 @@ func (o *Object) validate() error {
 		return bad("invalid object name")
 	case !generationRe.MatchString(o.Generation):
 		return bad("invalid generation %q", o.Generation)
+	case o.Metageneration != "" && !generationRe.MatchString(o.Metageneration):
+		return bad("invalid metageneration %q", o.Metageneration)
 	case o.Size < 0:
 		return bad("negative size")
 	case !sha256Re.MatchString(o.SHA256):

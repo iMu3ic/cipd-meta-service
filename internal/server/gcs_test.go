@@ -320,3 +320,67 @@ func TestGCSOffWithoutManifest(t *testing.T) {
 		t.Fatal("must not serve without a manifest")
 	}
 }
+
+func TestAutoMirrorGCSMissReloadsManifestAndRetries(t *testing.T) {
+	e := newEnv(t)
+	const objectName = "autofetched/object.bin"
+	payload := []byte("downloaded by the mirror worker")
+	sha, md5, crc := gcs.Hashes(payload)
+	obj := gcs.Object{Bucket: gcsBucket, Name: objectName, Generation: "321", Metageneration: "7", Size: int64(len(payload)), SHA256: sha, MD5Hash: md5, CRC32C: crc, ContentType: "application/x-autofetched", File: gcs.BlobPath(sha), Metadata: map[string]string{"source": "worker"}}
+	worker := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/mirror/gcs" {
+			t.Errorf("unexpected worker request: %s %s", r.Method, r.URL.Path)
+		}
+		if r.Header.Get("Authorization") != "Bearer worker-secret" {
+			t.Errorf("missing worker authorization")
+		}
+		var req struct {
+			Bucket     string `json:"bucket"`
+			Name       string `json:"name"`
+			Generation string `json:"generation"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Error(err)
+		}
+		if req.Bucket != gcsBucket || req.Name != objectName || req.Generation != "321" {
+			t.Errorf("unexpected request: %+v", req)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]string{"generation": "321"})
+	}))
+	defer worker.Close()
+	e.srv.SetAutoGCSMirror(worker.URL, "worker-secret", func() error {
+		blobPath := filepath.Join(filepath.Dir(e.indexPath), filepath.FromSlash(obj.File))
+		if err := os.MkdirAll(filepath.Dir(blobPath), 0o755); err != nil {
+			return err
+		}
+		if err := os.WriteFile(blobPath, payload, 0o644); err != nil {
+			return err
+		}
+		m := &gcs.Manifest{}
+		if err := m.Add(obj, true); err != nil {
+			return err
+		}
+		e.srv.ApplyGCS(m)
+		return nil
+	})
+	resp, body := e.request(t, http.MethodGet, "/"+gcsBucket+"/"+objectName+"?generation=321", nil)
+	if resp.StatusCode != http.StatusOK || body != string(payload) {
+		t.Fatalf("simple GCS download status=%d body=%q", resp.StatusCode, body)
+	}
+	if got := resp.Header.Get("X-Goog-Metageneration"); got != "7" {
+		t.Fatalf("X-Goog-Metageneration=%q, want 7", got)
+	}
+	resp, body = e.request(t, http.MethodGet, objectPath(objectName)+"?generation=321", nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("metadata status=%d body=%s", resp.StatusCode, body)
+	}
+	got := decodeObject(t, body)
+	if got["generation"] != "321" || got["metageneration"] != "7" || got["contentType"] != "application/x-autofetched" {
+		t.Fatalf("metadata not served after retry: %#v", got)
+	}
+	meta, _ := got["metadata"].(map[string]any)
+	if meta["source"] != "worker" {
+		t.Fatalf("custom metadata not preserved: %#v", got["metadata"])
+	}
+}

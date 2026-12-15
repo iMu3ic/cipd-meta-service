@@ -235,3 +235,59 @@ is no paging in listings; only anonymous reads are served.
 ## License
 
 Apache-2.0
+## On-demand CIPD and GCS mirroring (self-healing mode)
+
+The service can request missing CIPD packages and GCS objects from a separately
+deployed mirror worker. The service remains read-only; only the worker has
+upstream network access and write credentials. Configure the worker with the
+same package-file, GCS-blob and index repositories that the service reads:
+
+```sh
+export CIPD_MIRROR_WORKER_TOKEN='a-long-random-secret'
+# In the sync zone:
+go run ./cmd/cipd-meta-mirror-worker \
+  -addr 127.0.0.1:8100 \
+  -client-digests /path/to/depot_tools/cipd_client_version.digests \
+  -nexus-files-url https://nexus.example/repository/cipd-packages \
+  -nexus-index-url https://nexus.example/repository/cipd-index \
+  -gcs-nexus-blobs-url https://nexus.example/repository/gcs-blobs
+# By default the GCS manifest is stored in -nexus-index-url. If it is in a
+# separate repository, also pass -gcs-nexus-index-url.
+
+# On the service host (set the same token; use read-only Nexus credentials):
+go run ./cmd/cipd-meta-service \
+  -addr 127.0.0.1:8443 \
+  -nexus-files-url https://nexus.example/repository/cipd-packages \
+  -nexus-index-url https://nexus.example/repository/cipd-index \
+  -nexus-gcs-blobs-url https://nexus.example/repository/gcs-blobs \
+  -mirror-worker-url http://127.0.0.1:8100
+```
+
+When a CIPD lookup misses, the service synchronously asks the worker to mirror
+that exact package/version (or instance ID), reloads the index, and retries.
+When a GCS JSON API request, media download, or simple `/<bucket>/<object>`
+request misses, it asks the worker to mirror that exact object (and exact
+`generation`, when supplied), reloads `gcs-manifest.json`, and retries.
+
+The GCS worker uses the existing `gcsmirror` pipeline: it fetches upstream
+metadata, downloads the requested generation, validates size/MD5/CRC32C and
+optional SHA-256/size pins, stores the blob, then publishes the manifest. The
+manifest retains `generation`, `contentType`, and custom `metadata`; the service
+continues to return the GCS JSON metadata and media semantics. A requested
+historical generation is never silently replaced with the live generation.
+
+If the worker is not configured, the existing read-only behavior is preserved.
+The worker serializes writes to both mutable manifests; use a private network
+and a strong token. Do not expose its HTTP endpoint to build runners or the
+public internet.
+
+The worker can also be started with `-tls-cert` and `-tls-key` when it must be
+reached over a network; the service uses the system trust store for HTTPS. Pass
+`-client-digests` to pin extracted CIPD client binaries to the digests shipped
+with `depot_tools`.
+
+The service emits JSON access/diagnostic events with `request_id`, method,
+path, status, and duration. The legacy `MISSING <package> <version>` lines are
+preserved for existing collection scripts. `MISSING-GCS` is emitted when the
+object is still missing after the on-demand attempt, or when auto-mirroring is
+disabled.

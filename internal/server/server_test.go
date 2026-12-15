@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"io"
 	"log"
 	"net/http"
@@ -474,5 +475,60 @@ func TestClientEndpointWithFileBase(t *testing.T) {
 	want := "http://nexus.test/repository/pkgs/" + f.rel
 	if resp.StatusCode != http.StatusFound || resp.Header.Get("Location") != want {
 		t.Fatalf("status %d, Location %q, want %q", resp.StatusCode, resp.Header.Get("Location"), want)
+	}
+}
+
+func TestRequestIDIsReturned(t *testing.T) {
+	e := newEnv(t)
+	body, err := proto.Marshal(&repopb.ResolveVersionRequest{Package: testPkg, Version: "latest"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	req, err := http.NewRequest(http.MethodPost, e.ts.URL+"/prpc/cipd.Repository/ResolveVersion", bytes.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", prpcBinary)
+	req.Header.Set("X-Request-ID", "build-123")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if got := resp.Header.Get("X-Request-ID"); got != "build-123" {
+		t.Fatalf("request id = %q, want build-123", got)
+	}
+}
+
+func TestMirrorMissingCallsWorkerAndReloads(t *testing.T) {
+	worker := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/mirror" {
+			t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+		}
+		if got := r.Header.Get("Authorization"); got != "Bearer test-secret" {
+			t.Errorf("authorization = %q", got)
+		}
+		var req struct {
+			Package string `json:"package"`
+			Version string `json:"version"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Error(err)
+		}
+		if req.Package != "test/pkg" || req.Version != "latest" {
+			t.Errorf("request = %+v", req)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"instance_id":"test-instance"}`)
+	}))
+	defer worker.Close()
+	reloaded := false
+	s := New(t.TempDir(), publicBase)
+	s.SetAutoMirror(worker.URL, "test-secret", func() error { reloaded = true; return nil })
+	if !s.mirrorMissing(httptest.NewRequest(http.MethodPost, "/", nil), "test/pkg", "latest") {
+		t.Fatal("mirrorMissing returned false")
+	}
+	if !reloaded {
+		t.Fatal("index reload callback was not called")
 	}
 }

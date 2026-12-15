@@ -2,21 +2,29 @@
 package server
 
 import (
+	"bytes"
+	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync/atomic"
+	"time"
 
 	"go.chromium.org/luci/cipd/api/cipd/v1/caspb"
 	"go.chromium.org/luci/cipd/api/cipd/v1/repopb"
 
 	"github.com/iMu3ic/cipd-meta-service/internal/gcs"
 	"github.com/iMu3ic/cipd-meta-service/internal/index"
+	"github.com/iMu3ic/cipd-meta-service/internal/mirrorapi"
 	"github.com/iMu3ic/cipd-meta-service/internal/prpc"
 )
 
@@ -27,6 +35,10 @@ type snapshot struct {
 	idx   *index.Index
 	files map[string]bool // relative paths that are allowed to be served
 }
+
+type requestIDKey struct{}
+
+var requestSequence atomic.Uint64
 
 type Server struct {
 	root    string
@@ -42,10 +54,127 @@ type Server struct {
 	// and gcsBlobs says where their bytes are read from.
 	gcs      atomic.Pointer[gcs.Manifest]
 	gcsBlobs atomic.Pointer[blobSource]
+
+	autoMirror    atomic.Pointer[autoMirrorConfig]
+	autoGCSMirror atomic.Pointer[autoMirrorConfig]
+}
+
+type autoMirrorConfig struct {
+	endpoint string
+	token    string
+	reload   func() error
+	client   *http.Client
 }
 
 func New(root, publicURL string) *Server {
 	return &Server{root: root, baseURL: strings.TrimRight(publicURL, "/")}
+}
+
+// SetAutoMirror enables on-demand mirroring through a separately deployed
+// worker. The service itself remains read-only and does not need upstream
+// network access or Nexus write credentials.
+func (s *Server) SetAutoMirror(endpoint, token string, reload func() error) {
+	if endpoint == "" || reload == nil {
+		return
+	}
+	s.autoMirror.Store(&autoMirrorConfig{endpoint: strings.TrimRight(endpoint, "/"), token: token, reload: reload, client: &http.Client{Timeout: 10 * time.Minute}})
+}
+
+func (s *Server) autoMirrorEnabled() bool { return s.autoMirror.Load() != nil }
+
+func (s *Server) SetAutoGCSMirror(endpoint, token string, reload func() error) {
+	if endpoint == "" || reload == nil {
+		return
+	}
+	s.autoGCSMirror.Store(&autoMirrorConfig{endpoint: strings.TrimRight(endpoint, "/"), token: token, reload: reload, client: &http.Client{Timeout: 10 * time.Minute}})
+}
+
+func (s *Server) mirrorMissingGCS(r *http.Request, bucket, name, generation string) bool {
+	cfg := s.autoGCSMirror.Load()
+	if cfg == nil {
+		return false
+	}
+	started := time.Now()
+	slog.Info("gcs_mirror_requested", "request_id", requestID(r), "bucket", bucket, "object", name, "generation", generation)
+	body, _ := json.Marshal(mirrorapi.GCSRequest{Bucket: bucket, Name: name, Generation: generation})
+	req, err := http.NewRequestWithContext(r.Context(), http.MethodPost, cfg.endpoint+"/mirror/gcs", bytes.NewReader(body))
+	if err != nil {
+		slog.Error("gcs_mirror_request_failed", "request_id", requestID(r), "error", err)
+		return false
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if cfg.token != "" {
+		req.Header.Set("Authorization", "Bearer "+cfg.token)
+	}
+	resp, err := cfg.client.Do(req)
+	if err != nil {
+		slog.Error("gcs_mirror_failed", "request_id", requestID(r), "bucket", bucket, "object", name, "generation", generation, "error", err)
+		return false
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		var payload struct {
+			Error string `json:"error"`
+		}
+		_ = json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&payload)
+		slog.Error("gcs_mirror_failed", "request_id", requestID(r), "bucket", bucket, "object", name, "generation", generation, "status", resp.StatusCode, "error", payload.Error)
+		return false
+	}
+	var result mirrorapi.GCSResponse
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&result); err != nil {
+		slog.Error("gcs_mirror_response_invalid", "error", err)
+		return false
+	}
+	if err := cfg.reload(); err != nil {
+		slog.Error("gcs_manifest_reload_failed", "request_id", requestID(r), "error", err)
+		return false
+	}
+	slog.Info("gcs_mirror_completed", "request_id", requestID(r), "bucket", bucket, "object", name, "generation", result.Generation, "duration_ms", time.Since(started).Milliseconds())
+	return true
+}
+
+func (s *Server) mirrorMissing(r *http.Request, pkg, version string) bool {
+	cfg := s.autoMirror.Load()
+	if cfg == nil {
+		return false
+	}
+	started := time.Now()
+	slog.Info("mirror_requested", "request_id", requestID(r), "package", pkg, "version", version)
+	body, _ := json.Marshal(mirrorapi.Request{Package: pkg, Version: version})
+	req, err := http.NewRequestWithContext(r.Context(), http.MethodPost, cfg.endpoint+"/mirror", bytes.NewReader(body))
+	if err != nil {
+		slog.Error("mirror_request_failed", "request_id", requestID(r), "error", err)
+		return false
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if cfg.token != "" {
+		req.Header.Set("Authorization", "Bearer "+cfg.token)
+	}
+	resp, err := cfg.client.Do(req)
+	if err != nil {
+		slog.Error("mirror_failed", "request_id", requestID(r), "package", pkg, "version", version, "retryable", true, "error", err)
+		return false
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		var payload struct {
+			Error string `json:"error"`
+		}
+		_ = json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&payload)
+		slog.Error("mirror_failed", "request_id", requestID(r), "package", pkg, "version", version, "status", resp.StatusCode, "error", payload.Error)
+		return false
+	}
+	var result mirrorapi.Response
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&result); err != nil {
+		slog.Error("mirror_response_invalid", "request_id", requestID(r), "error", err)
+		return false
+	}
+	if err := cfg.reload(); err != nil {
+		slog.Error("mirror_index_reload_failed", "request_id", requestID(r), "package", pkg, "version", version, "error", err)
+		return false
+	}
+	slog.Info("mirror_completed", "request_id", requestID(r), "package", pkg, "version", version, "instance_id", result.InstanceID, "duration_ms", time.Since(started).Milliseconds())
+	return true
 }
 
 // SetFileBase makes GetInstanceURL return URLs under base instead of this
@@ -96,7 +225,38 @@ func (s *Server) Handler() http.Handler {
 		log.Printf("unhandled: %s %s", r.Method, r.URL.Path)
 		prpc.WriteError(w, prpc.CodeUnimplemented, "not implemented")
 	})
-	return mux
+	return s.requestLogger(mux)
+}
+
+// requestLogger adds a stable request ID and emits one structured access log
+// for every request, including requests rejected by individual handlers.
+func (s *Server) requestLogger(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		started := time.Now()
+		id := r.Header.Get("X-Request-ID")
+		if id == "" || len(id) > 128 {
+			id = strconv.FormatUint(requestSequence.Add(1), 10)
+		}
+		w.Header().Set("X-Request-ID", id)
+		r = r.WithContext(context.WithValue(r.Context(), requestIDKey{}, id))
+		sw := &statusWriter{ResponseWriter: w, status: http.StatusOK}
+		next.ServeHTTP(sw, r)
+		slog.Info("http_request", "request_id", id, "method", r.Method,
+			"path", r.URL.Path, "status", sw.status, "duration_ms", time.Since(started).Milliseconds(),
+			"remote_addr", r.RemoteAddr)
+	})
+}
+
+type statusWriter struct {
+	http.ResponseWriter
+	status int
+}
+
+func (w *statusWriter) WriteHeader(code int) { w.status = code; w.ResponseWriter.WriteHeader(code) }
+
+func requestID(r *http.Request) string {
+	id, _ := r.Context().Value(requestIDKey{}).(string)
+	return id
 }
 
 func (s *Server) writeIndexError(w http.ResponseWriter, err error) {
@@ -106,7 +266,7 @@ func (s *Server) writeIndexError(w http.ResponseWriter, err error) {
 	case errors.Is(err, index.ErrInvalid):
 		prpc.WriteError(w, prpc.CodeInvalidArgument, err.Error())
 	default:
-		log.Printf("internal error: %v", err)
+		slog.Error("index_lookup_failed", "error", err)
 		prpc.WriteError(w, prpc.CodeInternal, "internal error")
 	}
 }
@@ -122,16 +282,20 @@ func (s *Server) resolveVersion(w http.ResponseWriter, r *http.Request) {
 	}
 	inst, err := s.snap.Load().idx.Resolve(req.GetPackage(), version)
 	if err != nil {
-		if errors.Is(err, index.ErrNotFound) && index.ValidPackageName(req.GetPackage()) &&
+		if errors.Is(err, index.ErrNotFound) && index.ValidPackageName(req.GetPackage()) && !strings.ContainsAny(req.GetVersion(), " \t\r\n") && s.mirrorMissing(r, req.GetPackage(), req.GetVersion()) {
+			inst, err = s.snap.Load().idx.Resolve(req.GetPackage(), version)
+		}
+		if err != nil && errors.Is(err, index.ErrNotFound) && index.ValidPackageName(req.GetPackage()) &&
 			!strings.ContainsAny(req.GetVersion(), " \t\r\n") {
 			// One line per miss, in the format of cipd-meta-mirror -list:
 			// grep MISSING service.log | sed 's/.*MISSING //' | sort -u
+			slog.Warn("package_missing", "request_id", requestID(r), "method", "ResolveVersion", "package", req.GetPackage(), "version", req.GetVersion(), "reason", "version_not_in_index", "auto_mirror_configured", s.autoMirrorEnabled())
 			log.Printf("MISSING %s %s", req.GetPackage(), req.GetVersion())
 		}
 		s.writeIndexError(w, err)
 		return
 	}
-	log.Printf("ResolveVersion %s@%s -> %s", req.GetPackage(), req.GetVersion(), inst.HexDigest)
+	slog.Info("package_resolved", "request_id", requestID(r), "method", "ResolveVersion", "package", req.GetPackage(), "version", req.GetVersion(), "instance_id", inst.HexDigest)
 	prpc.WriteMessage(w, &repopb.Instance{
 		Package: req.GetPackage(),
 		Instance: &caspb.ObjectRef{
@@ -152,11 +316,18 @@ func (s *Server) getInstanceURL(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	inst, err := s.snap.Load().idx.Resolve(req.GetPackage(), ref.GetHexDigest())
+	if err != nil && errors.Is(err, index.ErrNotFound) && index.ValidPackageName(req.GetPackage()) && s.mirrorMissing(r, req.GetPackage(), ref.GetHexDigest()) {
+		inst, err = s.snap.Load().idx.Resolve(req.GetPackage(), ref.GetHexDigest())
+	}
 	if err != nil {
+		if errors.Is(err, index.ErrNotFound) {
+			slog.Warn("package_instance_missing", "request_id", requestID(r), "method", "GetInstanceURL", "package", req.GetPackage(), "instance_id", ref.GetHexDigest(), "reason", "instance_not_in_index")
+			log.Printf("MISSING %s %s", req.GetPackage(), ref.GetHexDigest())
+		}
 		s.writeIndexError(w, err)
 		return
 	}
-	log.Printf("GetInstanceURL %s@%s", req.GetPackage(), inst.HexDigest)
+	slog.Info("instance_url_resolved", "request_id", requestID(r), "package", req.GetPackage(), "instance_id", inst.HexDigest, "source", "mirror")
 	prpc.WriteMessage(w, &caspb.ObjectURL{SignedUrl: s.fileURL(inst.File)})
 }
 
@@ -184,15 +355,31 @@ func (s *Server) describeClient(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	inst, err := s.snap.Load().idx.Resolve(req.GetPackage(), ref.GetHexDigest())
+	if err != nil && errors.Is(err, index.ErrNotFound) && index.ValidPackageName(req.GetPackage()) && s.mirrorMissing(r, req.GetPackage(), ref.GetHexDigest()) {
+		inst, err = s.snap.Load().idx.Resolve(req.GetPackage(), ref.GetHexDigest())
+	}
+	if err != nil {
+		if errors.Is(err, index.ErrNotFound) {
+			slog.Warn("package_instance_missing", "request_id", requestID(r), "method", "DescribeClient", "package", req.GetPackage(), "instance_id", ref.GetHexDigest())
+			log.Printf("MISSING %s %s", req.GetPackage(), ref.GetHexDigest())
+		}
+		s.writeIndexError(w, err)
+		return
+	}
+	if inst.Client == nil && s.mirrorMissing(r, req.GetPackage(), ref.GetHexDigest()) {
+		inst, err = s.snap.Load().idx.Resolve(req.GetPackage(), ref.GetHexDigest())
+	}
 	if err != nil {
 		s.writeIndexError(w, err)
 		return
 	}
 	if inst.Client == nil {
+		slog.Warn("client_binary_missing", "request_id", requestID(r), "package", req.GetPackage(), "instance_id", inst.HexDigest, "reason", "client_metadata_absent")
+		log.Printf("MISSING %s %s", req.GetPackage(), ref.GetHexDigest())
 		prpc.WriteError(w, prpc.CodeNotFound, "no client binary for this instance")
 		return
 	}
-	log.Printf("DescribeClient %s@%s -> %s", req.GetPackage(), inst.HexDigest, inst.Client.SHA256)
+	slog.Info("client_described", "request_id", requestID(r), "package", req.GetPackage(), "instance_id", inst.HexDigest, "client_sha256", inst.Client.SHA256)
 	resp := &repopb.DescribeClientResponse{
 		Instance: &repopb.Instance{
 			Package: req.GetPackage(),
@@ -226,14 +413,23 @@ func (s *Server) clientBinary(w http.ResponseWriter, r *http.Request) {
 	}
 	pkg := index.ClientPackage(platform)
 	inst, err := s.snap.Load().idx.Resolve(pkg, version)
+	if (errors.Is(err, index.ErrNotFound) || (err == nil && inst.Client == nil)) && s.mirrorMissing(r, pkg, version) {
+		inst, err = s.snap.Load().idx.Resolve(pkg, version)
+	}
 	if err != nil || inst.Client == nil {
 		if errors.Is(err, index.ErrNotFound) && !strings.ContainsAny(version, " \t\r\n") {
+			slog.Warn("package_missing", "request_id", requestID(r), "method", "GET /client", "package", pkg, "version", version, "platform", platform, "reason", "version_not_in_index")
 			log.Printf("MISSING %s %s", pkg, version)
+		} else if err == nil && inst.Client == nil {
+			slog.Warn("client_binary_missing", "request_id", requestID(r), "method", "GET /client", "package", pkg, "version", version, "reason", "client_metadata_absent")
+			log.Printf("MISSING %s %s", pkg, version)
+		} else if err != nil && !errors.Is(err, index.ErrNotFound) {
+			slog.Error("client_lookup_failed", "request_id", requestID(r), "package", pkg, "version", version, "error", err)
 		}
 		http.NotFound(w, r)
 		return
 	}
-	log.Printf("client %s %s -> %s", platform, version, inst.Client.SHA256)
+	slog.Info("client_redirect", "request_id", requestID(r), "platform", platform, "version", version, "client_sha256", inst.Client.SHA256)
 	http.Redirect(w, r, s.fileURL(inst.Client.File), http.StatusFound)
 }
 

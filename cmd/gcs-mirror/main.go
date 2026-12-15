@@ -79,8 +79,8 @@ func run() int {
 			failed++
 			continue
 		}
-		log.Printf("ok %s generation=%s new_object=%t uploaded=%t live_changed=%t",
-			label, res.Generation, res.NewObject, res.Uploaded, res.LiveChanged)
+		log.Printf("ok %s generation=%s new_object=%t uploaded=%t live_changed=%t metadata_changed=%t",
+			label, res.Generation, res.NewObject, res.Uploaded, res.LiveChanged, res.MetadataChanged)
 	}
 	if failed > 0 {
 		log.Printf("%d of %d requests failed", failed, len(reqs))
