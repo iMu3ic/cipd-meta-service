@@ -59,6 +59,10 @@ func (s *HTTPSource) get(ctx context.Context, rawURL string) (*http.Response, er
 	return client.Do(req)
 }
 
+func objectURL(prefix, base, bucket, name string) string {
+	return base + prefix + url.PathEscape(bucket) + "/o/" + url.PathEscape(name)
+}
+
 type metadataResponse struct {
 	Name           string            `json:"name"`
 	Bucket         string            `json:"bucket"`
