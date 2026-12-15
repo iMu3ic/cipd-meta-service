@@ -14,7 +14,6 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"strconv"
 	"strings"
 	"time"
 
@@ -201,6 +200,5 @@ func startHostsProxy(raw string) (string, error) {
 	}
 	server := &http.Server{Handler: handler, ReadHeaderTimeout: 10 * time.Second}
 	go func() { _ = server.Serve(listener) }()
-	_ = strconv.IntSize // keep proxy implementation independent of platform-specific resolver behavior
 	return (&url.URL{Scheme: "http", Host: listener.Addr().String()}).String(), nil
 }
