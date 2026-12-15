@@ -48,3 +48,14 @@ func TestCLIArgs(t *testing.T) {
 		t.Fatalf("fetch args = %v, want %v", got, want)
 	}
 }
+
+func TestMergeEnvOverridesOnlyRequestedKeys(t *testing.T) {
+	got := mergeEnv(
+		[]string{"PATH=/bin", "HTTPS_PROXY=http://old-proxy:8080", "NEXUS_USER=user"},
+		[]string{"HTTPS_PROXY=http://new-proxy:8080", "HTTP_PROXY=http://new-proxy:8080"},
+	)
+	want := []string{"PATH=/bin", "HTTPS_PROXY=http://new-proxy:8080", "NEXUS_USER=user", "HTTP_PROXY=http://new-proxy:8080"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("mergeEnv() = %v, want %v", got, want)
+	}
+}
