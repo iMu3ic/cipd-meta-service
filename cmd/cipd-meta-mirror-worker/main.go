@@ -24,6 +24,7 @@ func main() {
 	addr := flag.String("addr", "127.0.0.1:8100", "worker listen address; expose only to cipd-meta-service")
 	cipd := flag.String("cipd", "cipd", "path to cipd client")
 	upstream := flag.String("upstream-url", "", "upstream CIPD URL (default: cipd client default)")
+	upstreamProxy := flag.String("upstream-proxy", "", "optional HTTP(S) proxy for upstream CIPD and GCS requests")
 	storeDir := flag.String("store-dir", "", "local store directory")
 	nexusFiles := flag.String("nexus-files-url", "", "Nexus raw repository for package files")
 	nexusIndex := flag.String("nexus-index-url", "", "Nexus raw repository for index.json")
@@ -62,7 +63,7 @@ func main() {
 			log.Fatal(err)
 		}
 	}
-	m := &mirror.Mirror{Upstream: &mirror.CLI{Binary: *cipd, ServiceURL: *upstream}, Files: fstore, Indexes: istore, ClientDigests: digests}
+	m := &mirror.Mirror{Upstream: &mirror.CLI{Binary: *cipd, ServiceURL: *upstream, ProxyURL: *upstreamProxy}, Files: fstore, Indexes: istore, ClientDigests: digests}
 	var gcsBlobs, gcsIndexes storage.Storage
 	switch {
 	case *storeDir != "" && *gcsNexusBlobs == "" && *gcsNexusIndex == "":
@@ -81,13 +82,13 @@ func main() {
 	default:
 		log.Fatal("GCS storage: use -store-dir, or configure CIPD Nexus storage and optional -gcs-nexus-blobs-url/-gcs-nexus-index-url")
 	}
-	gcsMirror := &gcsmirror.Mirror{Source: &gcsmirror.HTTPSource{BaseURL: *gcsAPI}, Blobs: gcsBlobs, Indexes: gcsIndexes}
+	gcsMirror := &gcsmirror.Mirror{Source: &gcsmirror.HTTPSource{BaseURL: *gcsAPI, ProxyURL: *upstreamProxy}, Blobs: gcsBlobs, Indexes: gcsIndexes}
 	h := &mirrorworker.Handler{Mirror: m, GCS: gcsMirror, Token: *token, Timeout: *timeout}
 	if (*tlsCert == "") != (*tlsKey == "") {
 		log.Fatal("-tls-cert and -tls-key must be set together")
 	}
 	httpSrv := &http.Server{Addr: *addr, Handler: h, ReadHeaderTimeout: 10 * time.Second, ReadTimeout: 30 * time.Second, IdleTimeout: 2 * time.Minute, WriteTimeout: *timeout + 30*time.Second}
-	slog.Info("mirror_worker_listening", "addr", *addr, "auth_enabled", true, "tls_enabled", *tlsCert != "", "client_digest_pinning", *clientDigests != "", "gcs_enabled", true)
+	slog.Info("mirror_worker_listening", "addr", *addr, "auth_enabled", true, "tls_enabled", *tlsCert != "", "client_digest_pinning", *clientDigests != "", "upstream_proxy_enabled", *upstreamProxy != "", "gcs_enabled", true)
 	if *tlsCert != "" {
 		log.Fatal(httpSrv.ListenAndServeTLS(*tlsCert, *tlsKey))
 	}
