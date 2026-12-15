@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"net/url"
+	"os"
 	"os/exec"
 	"strings"
 
@@ -14,7 +16,14 @@ import (
 type Runner func(ctx context.Context, name string, args ...string) ([]byte, error)
 
 func execRunner(ctx context.Context, name string, args ...string) ([]byte, error) {
+	return execRunnerWithEnv(ctx, nil, name, args...)
+}
+
+func execRunnerWithEnv(ctx context.Context, extraEnv []string, name string, args ...string) ([]byte, error) {
 	cmd := exec.CommandContext(ctx, name, args...)
+	if len(extraEnv) != 0 {
+		cmd.Env = mergeEnv(os.Environ(), extraEnv)
+	}
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	out, err := cmd.Output()
@@ -24,12 +33,34 @@ func execRunner(ctx context.Context, name string, args ...string) ([]byte, error
 	return out, nil
 }
 
+func mergeEnv(base, extra []string) []string {
+	values := make(map[string]string, len(base)+len(extra))
+	order := make([]string, 0, len(base)+len(extra))
+	for _, entry := range append(base, extra...) {
+		key, value, ok := strings.Cut(entry, "=")
+		if !ok {
+			continue
+		}
+		if _, exists := values[key]; !exists {
+			order = append(order, key)
+		}
+		values[key] = value
+	}
+	out := make([]string, 0, len(values))
+	for _, key := range order {
+		out = append(out, key+"="+values[key])
+	}
+	return out
+}
+
 // CLI is an Upstream that drives the real cipd client.
 type CLI struct {
 	// Binary is the path to the cipd client; "cipd" if empty.
 	Binary string
 	// ServiceURL is the upstream CIPD backend; the client's default if empty.
 	ServiceURL string
+	// ProxyURL, when set, is applied only to the cipd subprocess.
+	ProxyURL string
 	// Run runs commands; a real exec if nil. Tests replace it.
 	Run Runner
 }
@@ -42,11 +73,16 @@ func (c *CLI) run(ctx context.Context, args ...string) ([]byte, error) {
 	if c.ServiceURL != "" {
 		args = append(args, "-service-url", c.ServiceURL)
 	}
-	run := c.Run
-	if run == nil {
-		run = execRunner
+	if c.Run != nil {
+		return c.Run(ctx, bin, args...)
 	}
-	return run(ctx, bin, args...)
+	if c.ProxyURL == "" {
+		return execRunner(ctx, bin, args...)
+	}
+	if _, err := url.ParseRequestURI(c.ProxyURL); err != nil {
+		return nil, fmt.Errorf("invalid upstream proxy URL %q: %w", c.ProxyURL, err)
+	}
+	return execRunnerWithEnv(ctx, []string{"HTTP_PROXY=" + c.ProxyURL, "HTTPS_PROXY=" + c.ProxyURL}, bin, args...)
 }
 
 // Resolve runs "cipd resolve <pkg> -version <version>".
