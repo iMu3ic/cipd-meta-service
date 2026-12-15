@@ -286,6 +286,24 @@ reached over a network; the service uses the system trust store for HTTPS. Pass
 `-client-digests` to pin extracted CIPD client binaries to the digests shipped
 with `depot_tools`.
 
+The worker can bypass local `/etc/hosts` overrides without changing the
+service's resolver. Use `-upstream-hosts` to give the worker its own
+`hostname=IP` mappings (repeat a hostname to provide fallback IPs):
+
+```sh
+go run ./cmd/cipd-meta-mirror-worker \
+  -upstream-hosts 'chrome-infra-packages.appspot.com=REAL_IP;storage.googleapis.com=REAL_IP;www.googleapis.com=REAL_IP;commondatastorage.googleapis.com=REAL_IP' \
+  ...
+```
+
+Replace `REAL_IP` with the actual upstream addresses for your network. This
+starts a loopback-only proxy inside the worker and passes it to both the
+`cipd` subprocess and the GCS HTTP client. The proxy connects to the configured
+IP while retaining the original hostname for HTTP Host and TLS SNI/certificate
+verification. The service process continues to use its normal resolver and can
+keep those Google names mapped to its local interception address.
+`-upstream-hosts` and `-upstream-proxy` are mutually exclusive.
+
 The service emits JSON access/diagnostic events with `request_id`, method,
 path, status, and duration. The legacy `MISSING <package> <version>` lines are
 preserved for existing collection scripts. `MISSING-GCS` is emitted when the

@@ -21,6 +21,8 @@ type HTTPSource struct {
 	// Client is the HTTP client; a plain one if nil. It should not have an
 	// overall timeout: objects can be large.
 	Client *http.Client
+	// ProxyURL optionally routes only GCS source requests through an HTTP proxy.
+	ProxyURL string
 }
 
 func (s *HTTPSource) base() string {
@@ -30,16 +32,29 @@ func (s *HTTPSource) base() string {
 	return strings.TrimRight(s.BaseURL, "/")
 }
 
+func (s *HTTPSource) httpClient() (*http.Client, error) {
+	if s.Client != nil {
+		return s.Client, nil
+	}
+	if s.ProxyURL == "" {
+		return &http.Client{}, nil
+	}
+	proxyURL, err := url.ParseRequestURI(s.ProxyURL)
+	if err != nil || (proxyURL.Scheme != "http" && proxyURL.Scheme != "https") || proxyURL.Host == "" {
+		return nil, fmt.Errorf("invalid GCS upstream proxy URL %q", s.ProxyURL)
+	}
+	return &http.Client{Transport: &http.Transport{Proxy: http.ProxyURL(proxyURL)}}, nil
+}
+
 func (s *HTTPSource) get(ctx context.Context, rawURL string) (*http.Response, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
 		return nil, err
 	}
-	// Ask for the stored bytes as they are.
 	req.Header.Set("Accept-Encoding", "identity")
-	client := s.Client
-	if client == nil {
-		client = &http.Client{}
+	client, err := s.httpClient()
+	if err != nil {
+		return nil, err
 	}
 	return client.Do(req)
 }
