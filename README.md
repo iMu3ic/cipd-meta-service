@@ -276,6 +276,31 @@ manifest retains `generation`, `contentType`, and custom `metadata`; the service
 continues to return the GCS JSON metadata and media semantics. A requested
 historical generation is never silently replaced with the live generation.
 
+### Worker on a machine that sees the Google names as the service
+
+If the worker's own hosts file or DNS sends `storage.googleapis.com`,
+`chrome-infra-packages.appspot.com` and the other Google names to
+cipd-meta-service (a laptop where you tried
+[`docs/google-names.md`](docs/google-names.md), or a sync host on the build
+network), the worker would call the service and wait for itself. By default
+(`-upstream-isolation=true`) the worker therefore sends its upstream traffic,
+both the GCS requests and the `cipd` client process, through a small CONNECT
+proxy on a loopback port. The proxy:
+
+- resolves names by asking `-upstream-dns` (default `1.1.1.1:53,8.8.8.8:53`)
+  directly, so `/etc/hosts` and the system resolver are not used;
+- tunnels only to the four Google names (plus the hosts of `-upstream-url`,
+  `-gcs-api-url` and `-upstream-hosts`), only on port 443, and the TLS stays end
+  to end, so the real Google certificate is still verified;
+- refuses an answer that is loopback, link-local or (unless
+  `-upstream-allow-private`) private, and says so in the log
+  (`upstream_proxy_denied`), which is what you see if the DNS server itself
+  redirects the names to the service.
+
+Use `-upstream-isolation=false` when the worker's DNS is correct and UDP/TCP 53
+to public resolvers is blocked, and point `-cipd` at a real `cipd` binary
+rather than the `depot_tools` wrapper, which fetches its own client.
+
 If the worker is not configured, the existing read-only behavior is preserved.
 The worker serializes writes to both mutable manifests; use a private network
 and a strong token. Do not expose its HTTP endpoint to build runners or the

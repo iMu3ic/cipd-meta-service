@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"os"
 	"os/exec"
 	"strings"
 
@@ -13,15 +14,22 @@ import (
 // Runner runs an external command and returns its standard output.
 type Runner func(ctx context.Context, name string, args ...string) ([]byte, error)
 
-func execRunner(ctx context.Context, name string, args ...string) ([]byte, error) {
-	cmd := exec.CommandContext(ctx, name, args...)
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
-	out, err := cmd.Output()
-	if err != nil {
-		return nil, fmt.Errorf("%s %s: %w: %s", name, strings.Join(args, " "), err, strings.TrimSpace(stderr.String()))
+// execRunnerEnv returns a Runner that runs real commands with extra
+// environment entries added to the current environment (later entries win).
+func execRunnerEnv(env []string) Runner {
+	return func(ctx context.Context, name string, args ...string) ([]byte, error) {
+		cmd := exec.CommandContext(ctx, name, args...)
+		if len(env) > 0 {
+			cmd.Env = append(os.Environ(), env...)
+		}
+		var stderr bytes.Buffer
+		cmd.Stderr = &stderr
+		out, err := cmd.Output()
+		if err != nil {
+			return nil, fmt.Errorf("%s %s: %w: %s", name, strings.Join(args, " "), err, strings.TrimSpace(stderr.String()))
+		}
+		return out, nil
 	}
-	return out, nil
 }
 
 // CLI is an Upstream that drives the real cipd client.
@@ -30,6 +38,9 @@ type CLI struct {
 	Binary string
 	// ServiceURL is the upstream CIPD backend; the client's default if empty.
 	ServiceURL string
+	// Env is added to the environment of the cipd process, for example the
+	// proxy settings of the worker. Ignored when Run is set.
+	Env []string
 	// Run runs commands; a real exec if nil. Tests replace it.
 	Run Runner
 }
@@ -44,7 +55,7 @@ func (c *CLI) run(ctx context.Context, args ...string) ([]byte, error) {
 	}
 	run := c.Run
 	if run == nil {
-		run = execRunner
+		run = execRunnerEnv(c.Env)
 	}
 	return run(ctx, bin, args...)
 }

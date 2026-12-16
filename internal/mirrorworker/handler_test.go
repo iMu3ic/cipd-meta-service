@@ -89,3 +89,44 @@ func TestGCSMirrorEndpointWritesManifestAndMetadata(t *testing.T) {
 		t.Fatalf("metadata not preserved: %#v", obj)
 	}
 }
+
+// slowGCSSource takes delay to download each object, honouring cancellation.
+type slowGCSSource struct {
+	testGCSSource
+	delay time.Duration
+}
+
+func (s slowGCSSource) Download(ctx context.Context, bucket, name, generation string, w io.Writer) error {
+	select {
+	case <-time.After(s.delay):
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	return s.testGCSSource.Download(ctx, bucket, name, generation, w)
+}
+
+// A job's time budget must start when it gets the write lock. Two jobs of
+// 200ms each fit a 300ms timeout one after the other; if the budget started
+// while waiting for the lock, the second job would run out of time.
+func TestQueuedJobKeepsItsOwnTimeBudget(t *testing.T) {
+	store := localfs.New(t.TempDir())
+	src := slowGCSSource{testGCSSource{data: []byte("payload")}, 200 * time.Millisecond}
+	gm := &gcsmirror.Mirror{Source: src, Blobs: store, Indexes: store}
+	h := &Handler{GCS: gm, Token: "secret", Timeout: 300 * time.Millisecond}
+	codes := make(chan int, 2)
+	for _, name := range []string{"first", "second"} {
+		go func() {
+			body := `{"bucket":"bucket","name":"` + name + `","generation":"123"}`
+			r := httptest.NewRequest(http.MethodPost, "/mirror/gcs", strings.NewReader(body))
+			r.Header.Set("Authorization", "Bearer secret")
+			w := httptest.NewRecorder()
+			h.ServeHTTP(w, r)
+			codes <- w.Code
+		}()
+	}
+	for range 2 {
+		if code := <-codes; code != http.StatusOK {
+			t.Fatalf("status = %d, want 200 for both queued jobs", code)
+		}
+	}
+}

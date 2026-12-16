@@ -82,11 +82,13 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if timeout <= 0 {
 			timeout = 8 * time.Minute
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), timeout)
+		// The job's time budget starts when it gets the write lock, not
+		// while it waits behind another job.
 		h.runMu.Lock()
+		ctx, cancel := context.WithTimeout(context.Background(), timeout)
 		f.result, f.err = h.Mirror.Run(ctx, mirror.Request{Package: req.Package, Version: req.Version})
-		h.runMu.Unlock()
 		cancel()
+		h.runMu.Unlock()
 		h.mu.Lock()
 		delete(h.flights, key)
 		close(f.done)
@@ -141,11 +143,11 @@ func (h *Handler) serveGCS(w http.ResponseWriter, r *http.Request) {
 		if timeout <= 0 {
 			timeout = 8 * time.Minute
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), timeout)
 		h.runMu.Lock()
+		ctx, cancel := context.WithTimeout(context.Background(), timeout)
 		f.gcsResult, f.err = h.GCS.Run(ctx, gcsmirror.Request{Bucket: req.Bucket, Name: req.Name, Generation: req.Generation})
-		h.runMu.Unlock()
 		cancel()
+		h.runMu.Unlock()
 		h.mu.Lock()
 		delete(h.flights, key)
 		close(f.done)

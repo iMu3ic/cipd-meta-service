@@ -48,3 +48,13 @@ func TestCLIArgs(t *testing.T) {
 		t.Fatalf("fetch args = %v, want %v", got, want)
 	}
 }
+
+func TestExecRunnerEnvAddsEnvironment(t *testing.T) {
+	out, err := execRunnerEnv([]string{"CIPD_TEST_VAR=from-worker"})(context.Background(), "sh", "-c", "printf %s \"$CIPD_TEST_VAR\"")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(out) != "from-worker" {
+		t.Fatalf("out = %q", out)
+	}
+}
