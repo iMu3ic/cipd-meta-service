@@ -3,10 +3,12 @@ package mirrorworker
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -105,14 +107,14 @@ func (s slowGCSSource) Download(ctx context.Context, bucket, name, generation st
 	return s.testGCSSource.Download(ctx, bucket, name, generation, w)
 }
 
-// A job's time budget must start when it gets the write lock. Two jobs of
-// 200ms each fit a 300ms timeout one after the other; if the budget started
-// while waiting for the lock, the second job would run out of time.
+// A job's time budget must start when it gets a slot. With one slot, two jobs
+// of 200ms each fit a 300ms timeout one after the other; if the budget started
+// while waiting for the slot, the second job would run out of time.
 func TestQueuedJobKeepsItsOwnTimeBudget(t *testing.T) {
 	store := localfs.New(t.TempDir())
 	src := slowGCSSource{testGCSSource{data: []byte("payload")}, 200 * time.Millisecond}
 	gm := &gcsmirror.Mirror{Source: src, Blobs: store, Indexes: store}
-	h := &Handler{GCS: gm, Token: "secret", Timeout: 300 * time.Millisecond}
+	h := &Handler{GCS: gm, Token: "secret", Timeout: 300 * time.Millisecond, MaxParallel: 1}
 	codes := make(chan int, 2)
 	for _, name := range []string{"first", "second"} {
 		go func() {
@@ -128,5 +130,67 @@ func TestQueuedJobKeepsItsOwnTimeBudget(t *testing.T) {
 		if code := <-codes; code != http.StatusOK {
 			t.Fatalf("status = %d, want 200 for both queued jobs", code)
 		}
+	}
+}
+
+// peakGCSSource lets the test see how many downloads run at once.
+type peakGCSSource struct {
+	data    []byte
+	mu      sync.Mutex
+	running int
+	peak    int
+}
+
+func (s *peakGCSSource) Metadata(_ context.Context, bucket, name, _ string) (*gcsmirror.Meta, error) {
+	_, md5, crc := gcs.Hashes(s.data)
+	return &gcsmirror.Meta{Bucket: bucket, Name: name, Generation: "123", Metageneration: "1", Size: int64(len(s.data)), MD5Hash: md5, CRC32C: crc, ContentType: "application/octet-stream"}, nil
+}
+
+func (s *peakGCSSource) Download(_ context.Context, _, _, _ string, w io.Writer) error {
+	s.mu.Lock()
+	s.running++
+	if s.running > s.peak {
+		s.peak = s.running
+	}
+	s.mu.Unlock()
+	time.Sleep(150 * time.Millisecond)
+	s.mu.Lock()
+	s.running--
+	s.mu.Unlock()
+	_, err := w.Write(s.data)
+	return err
+}
+
+func TestWorkerRunsJobsInParallelUpToTheLimit(t *testing.T) {
+	store := localfs.New(t.TempDir())
+	src := &peakGCSSource{data: []byte("payload")}
+	gm := &gcsmirror.Mirror{Source: src, Blobs: store, Indexes: store}
+	h := &Handler{GCS: gm, Token: "secret", Timeout: time.Minute, MaxParallel: 3}
+
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			body := fmt.Sprintf(`{"bucket":"bucket","name":"obj%d"}`, i)
+			r := httptest.NewRequest(http.MethodPost, "/mirror/gcs", strings.NewReader(body))
+			r.Header.Set("Authorization", "Bearer secret")
+			w := httptest.NewRecorder()
+			h.ServeHTTP(w, r)
+			if w.Code != http.StatusOK {
+				t.Errorf("obj%d: status %d: %s", i, w.Code, w.Body.String())
+			}
+		}(i)
+	}
+	wg.Wait()
+
+	src.mu.Lock()
+	peak := src.peak
+	src.mu.Unlock()
+	if peak < 2 {
+		t.Errorf("at most %d jobs ran at once, jobs must overlap", peak)
+	}
+	if peak > 3 {
+		t.Errorf("%d jobs ran at once, the limit is 3", peak)
 	}
 }

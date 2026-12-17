@@ -18,14 +18,40 @@ import (
 	"github.com/iMu3ic/cipd-meta-service/internal/mirrorapi"
 )
 
+// DefaultMaxParallel is how many mirror jobs run at the same time unless
+// Handler.MaxParallel says otherwise.
+const DefaultMaxParallel = 4
+
 type Handler struct {
 	Mirror  *mirror.Mirror
 	GCS     *gcsmirror.Mirror
 	Token   string
 	Timeout time.Duration
+	// MaxParallel bounds the jobs that run at once; DefaultMaxParallel if not
+	// positive. Jobs download in parallel. Writing a manifest is serialized
+	// inside Mirror and GCS, so the manifests stay consistent.
+	MaxParallel int
+
 	mu      sync.Mutex
-	runMu   sync.Mutex // Serialize writes to the mutable CIPD and GCS manifests.
 	flights map[string]*flight
+	slots   chan struct{}
+}
+
+// acquire waits for a free job slot and returns the function that frees it.
+// The time budget of a job starts after this, not while it waits for a slot.
+func (h *Handler) acquire() (release func()) {
+	h.mu.Lock()
+	if h.slots == nil {
+		n := h.MaxParallel
+		if n <= 0 {
+			n = DefaultMaxParallel
+		}
+		h.slots = make(chan struct{}, n)
+	}
+	slots := h.slots
+	h.mu.Unlock()
+	slots <- struct{}{}
+	return func() { <-slots }
 }
 
 type flight struct {
@@ -82,13 +108,13 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if timeout <= 0 {
 			timeout = 8 * time.Minute
 		}
-		// The job's time budget starts when it gets the write lock, not
-		// while it waits behind another job.
-		h.runMu.Lock()
+		// The job's time budget starts when it gets a slot, not while it
+		// waits behind other jobs.
+		release := h.acquire()
 		ctx, cancel := context.WithTimeout(context.Background(), timeout)
 		f.result, f.err = h.Mirror.Run(ctx, mirror.Request{Package: req.Package, Version: req.Version})
 		cancel()
-		h.runMu.Unlock()
+		release()
 		h.mu.Lock()
 		delete(h.flights, key)
 		close(f.done)
@@ -114,8 +140,8 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewEncoder(w).Encode(mirrorapi.Response{InstanceID: f.result.InstanceID})
 }
 
-// serveGCS mirrors one GCS object. The worker serializes manifest writes so
-// concurrent CIPD and GCS jobs cannot race on shared backing storage.
+// serveGCS mirrors one GCS object. Objects download in parallel; the GCS
+// mirror serializes the writes of the manifest.
 func (h *Handler) serveGCS(w http.ResponseWriter, r *http.Request) {
 	if h.GCS == nil {
 		http.Error(w, `{"error":"GCS mirroring is not configured"}`, http.StatusServiceUnavailable)
@@ -143,11 +169,11 @@ func (h *Handler) serveGCS(w http.ResponseWriter, r *http.Request) {
 		if timeout <= 0 {
 			timeout = 8 * time.Minute
 		}
-		h.runMu.Lock()
+		release := h.acquire()
 		ctx, cancel := context.WithTimeout(context.Background(), timeout)
 		f.gcsResult, f.err = h.GCS.Run(ctx, gcsmirror.Request{Bucket: req.Bucket, Name: req.Name, Generation: req.Generation})
 		cancel()
-		h.runMu.Unlock()
+		release()
 		h.mu.Lock()
 		delete(h.flights, key)
 		close(f.done)

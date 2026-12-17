@@ -17,9 +17,11 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/iMu3ic/cipd-meta-service/internal/gcs"
+	"github.com/iMu3ic/cipd-meta-service/internal/keylock"
 	"github.com/iMu3ic/cipd-meta-service/internal/storage"
 )
 
@@ -58,6 +60,12 @@ type Mirror struct {
 	Indexes storage.Storage
 	// Now returns the current time; time.Now if nil.
 	Now func() time.Time
+
+	// Run may be called from several goroutines. Downloads then proceed in
+	// parallel; only the read-modify-write of the manifest is serialized by
+	// mu, and one blob is written by one goroutine at a time (blobs).
+	mu    sync.Mutex
+	blobs keylock.Locker
 }
 
 // Request asks to mirror one object.
@@ -114,31 +122,24 @@ func (m *Mirror) loadManifest(ctx context.Context) (*gcs.Manifest, []byte, error
 	return manifest, raw.Bytes(), nil
 }
 
-// Run mirrors one object.
-func (m *Mirror) Run(ctx context.Context, req Request) (*Result, error) {
-	if req.Bucket == "" || req.Name == "" {
-		return nil, errors.New("bucket and object name are required")
-	}
-	if req.Generation != "" {
-		if _, err := strconv.ParseUint(req.Generation, 10, 64); err != nil {
-			return nil, fmt.Errorf("invalid generation %q", req.Generation)
-		}
-	}
+// plan is what a request means for the manifest as it is right now.
+type plan struct {
+	manifest *gcs.Manifest
+	oldRaw   []byte
+	res      *Result
+	existing *gcs.Object
+}
+
+// plan loads the manifest and works out what the request would change. It is
+// called twice by Run: before the download, and again under the lock just
+// before the manifest is written, because another request may have changed
+// the manifest in the meantime.
+func (m *Mirror) plan(ctx context.Context, req Request, meta *Meta, wantLive bool) (*plan, error) {
 	manifest, oldRaw, err := m.loadManifest(ctx)
 	if err != nil {
 		return nil, err
 	}
-
-	meta, err := m.Source.Metadata(ctx, req.Bucket, req.Name, req.Generation)
-	if err != nil {
-		return nil, fmt.Errorf("metadata of %s/%s: %w", req.Bucket, req.Name, err)
-	}
-	if meta.Generation == "" || (req.Generation != "" && meta.Generation != req.Generation) {
-		return nil, fmt.Errorf("%s/%s: the source answered with generation %q, asked for %q", req.Bucket, req.Name, meta.Generation, req.Generation)
-	}
 	res := &Result{Generation: meta.Generation}
-	wantLive := req.Generation == ""
-
 	existing, err := manifest.Find(req.Bucket, req.Name, meta.Generation)
 	switch {
 	case err == nil:
@@ -158,35 +159,84 @@ func (m *Mirror) Run(ctx context.Context, req Request) (*Result, error) {
 		return nil, err
 	}
 	res.LiveChanged = wantLive && manifest.LiveGeneration(req.Bucket, req.Name) != meta.Generation
-	if req.DryRun || !res.Changed() {
-		return res, nil
+	return &plan{manifest: manifest, oldRaw: oldRaw, res: res, existing: existing}, nil
+}
+
+// Run mirrors one object. It is safe to call concurrently.
+func (m *Mirror) Run(ctx context.Context, req Request) (*Result, error) {
+	if req.Bucket == "" || req.Name == "" {
+		return nil, errors.New("bucket and object name are required")
+	}
+	if req.Generation != "" {
+		if _, err := strconv.ParseUint(req.Generation, 10, 64); err != nil {
+			return nil, fmt.Errorf("invalid generation %q", req.Generation)
+		}
 	}
 
-	obj := existing
-	if res.NewObject {
-		var uploaded bool
-		if obj, uploaded, err = m.fetch(ctx, req, meta); err != nil {
-			return nil, err
-		}
-		res.Uploaded = uploaded
+	meta, err := m.Source.Metadata(ctx, req.Bucket, req.Name, req.Generation)
+	if err != nil {
+		return nil, fmt.Errorf("metadata of %s/%s: %w", req.Bucket, req.Name, err)
 	}
-	if err := manifest.Add(*obj, wantLive); err != nil {
+	if meta.Generation == "" || (req.Generation != "" && meta.Generation != req.Generation) {
+		return nil, fmt.Errorf("%s/%s: the source answered with generation %q, asked for %q", req.Bucket, req.Name, meta.Generation, req.Generation)
+	}
+	wantLive := req.Generation == ""
+
+	// First look, to find out whether there is anything to do.
+	m.mu.Lock()
+	first, err := m.plan(ctx, req, meta, wantLive)
+	m.mu.Unlock()
+	if err != nil {
 		return nil, err
 	}
-	data, err := manifest.Marshal()
+	if req.DryRun || !first.res.Changed() {
+		return first.res, nil
+	}
+
+	// The slow part, outside the manifest lock.
+	var fetched *gcs.Object
+	uploaded := false
+	if first.res.NewObject {
+		if fetched, uploaded, err = m.fetch(ctx, req, meta); err != nil {
+			return nil, err
+		}
+	}
+
+	// Commit against the manifest as it is now.
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	cur, err := m.plan(ctx, req, meta, wantLive)
+	if err != nil {
+		return nil, err
+	}
+	cur.res.Uploaded = uploaded
+	if !cur.res.Changed() {
+		return cur.res, nil // a concurrent request already recorded all of it
+	}
+	obj := cur.existing
+	if cur.res.NewObject {
+		if fetched == nil {
+			return nil, fmt.Errorf("%s/%s: the manifest changed during the request, retry", req.Bucket, req.Name)
+		}
+		obj = fetched
+	}
+	if err := cur.manifest.Add(*obj, wantLive); err != nil {
+		return nil, err
+	}
+	data, err := cur.manifest.Marshal()
 	if err != nil {
 		return nil, fmt.Errorf("the new manifest is invalid: %w", err)
 	}
-	if oldRaw != nil {
+	if cur.oldRaw != nil {
 		name := fmt.Sprintf("%s/gcs-manifest-%s.json", snapshotDir, m.now().UTC().Format("20060102T150405.000000000Z"))
-		if err := m.Indexes.Put(ctx, name, bytes.NewReader(oldRaw), int64(len(oldRaw))); err != nil {
+		if err := m.Indexes.Put(ctx, name, bytes.NewReader(cur.oldRaw), int64(len(cur.oldRaw))); err != nil {
 			return nil, fmt.Errorf("saving the previous manifest: %w", err)
 		}
 	}
 	if err := m.Indexes.Put(ctx, gcs.ManifestFileName, bytes.NewReader(data), int64(len(data))); err != nil {
 		return nil, fmt.Errorf("writing the manifest: %w", err)
 	}
-	return res, nil
+	return cur.res, nil
 }
 
 func equalMetadata(a, b map[string]string) bool {
@@ -263,6 +313,8 @@ func (m *Mirror) fetch(ctx context.Context, req Request, meta *Meta) (*gcs.Objec
 // storeBlob writes the content unless the blob is already there. An existing
 // blob is checked, not trusted.
 func (m *Mirror) storeBlob(ctx context.Context, rel, digest string, content *os.File, size int64) (bool, error) {
+	// Objects with the same content share a blob: write it once.
+	defer m.blobs.Lock(rel)()
 	exists, err := m.Blobs.Exists(ctx, rel)
 	if err != nil {
 		return false, err

@@ -186,12 +186,20 @@ func TestGetInstanceURL(t *testing.T) {
 
 func TestGetInstanceURLRejects(t *testing.T) {
 	e := newEnv(t)
+	// The algorithm must agree with the length of the digest.
 	resp, _ := e.call(t, "GetInstanceURL", prpcBinary, &repopb.GetInstanceURLRequest{
 		Package:  testPkg,
-		Instance: &caspb.ObjectRef{HashAlgo: caspb.HashAlgo_SHA1, HexDigest: strings.Repeat("a", 40)},
+		Instance: &caspb.ObjectRef{HashAlgo: caspb.HashAlgo_SHA1, HexDigest: strings.Repeat("a", 64)},
 	})
 	if grpcCode(resp) != "3" {
-		t.Errorf("sha1 ref: grpc code %q, want 3", grpcCode(resp))
+		t.Errorf("sha1 algo with a sha256 digest: grpc code %q, want 3", grpcCode(resp))
+	}
+	resp, _ = e.call(t, "GetInstanceURL", prpcBinary, &repopb.GetInstanceURLRequest{
+		Package:  testPkg,
+		Instance: &caspb.ObjectRef{HashAlgo: caspb.HashAlgo_SHA256, HexDigest: strings.Repeat("a", 40)},
+	})
+	if grpcCode(resp) != "3" {
+		t.Errorf("sha256 algo with a sha1 digest: grpc code %q, want 3", grpcCode(resp))
 	}
 	resp, _ = e.call(t, "GetInstanceURL", prpcBinary, &repopb.GetInstanceURLRequest{
 		Package:  testPkg,

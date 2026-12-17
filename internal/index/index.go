@@ -14,7 +14,12 @@ import (
 )
 
 const (
-	HashSHA256   = "sha256"
+	HashSHA256 = "sha256"
+
+	// HashSHA1 is the algorithm of legacy instance IDs (40 hex characters),
+	// still used by older packages such as infra/python/wheels/*.
+	HashSHA1 = "sha1"
+
 	maxIndexSize = 16 << 20 // 16 MiB
 
 	// FileName is the name of the index file in a store.
@@ -217,11 +222,12 @@ func (idx *Index) Validate() error {
 		}
 		known := make(map[string]bool)
 		for _, inst := range p.Instances {
+			algo, algoOK := AlgoOfHex(inst.HexDigest)
 			switch {
-			case inst.HashAlgo != HashSHA256:
+			case inst.HashAlgo != HashSHA256 && inst.HashAlgo != HashSHA1:
 				return fmt.Errorf("package %q: unsupported hash_algo %q", name, inst.HashAlgo)
-			case !hexDigestRe.MatchString(inst.HexDigest):
-				return fmt.Errorf("package %q: invalid hex_digest %q", name, inst.HexDigest)
+			case !algoOK || algo != inst.HashAlgo:
+				return fmt.Errorf("package %q: invalid hex_digest %q for hash_algo %q", name, inst.HexDigest, inst.HashAlgo)
 			case known[inst.HexDigest]:
 				return fmt.Errorf("package %q: duplicate instance %s", name, inst.HexDigest)
 			case inst.Size < 0:
@@ -273,7 +279,7 @@ func validateClient(pkg string, c *Client) error {
 	return nil
 }
 
-// Resolve turns a version (hex digest, "key:value" tag or ref) into an instance.
+// Resolve turns a version (hex digest of either algorithm, "key:value" tag or ref) into an instance.
 func (idx *Index) Resolve(pkg, version string) (Instance, error) {
 	if version == "" {
 		return Instance{}, fmt.Errorf("%w: empty version", ErrInvalid)
@@ -284,8 +290,8 @@ func (idx *Index) Resolve(pkg, version string) (Instance, error) {
 	}
 	digest := version
 	switch {
-	case hexDigestRe.MatchString(version):
-		// the version is already a digest
+	case IsInstanceDigest(version):
+		// the version is already a digest (SHA-256, or legacy SHA-1)
 	case strings.Contains(version, ":"):
 		digest, ok = p.Tags[version]
 	default:

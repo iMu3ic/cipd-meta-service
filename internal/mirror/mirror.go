@@ -15,14 +15,17 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"hash"
 	"io"
 	"os"
 	"path"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/iMu3ic/cipd-meta-service/internal/index"
+	"github.com/iMu3ic/cipd-meta-service/internal/keylock"
 	"github.com/iMu3ic/cipd-meta-service/internal/storage"
 )
 
@@ -60,6 +63,12 @@ type Mirror struct {
 	// cipd_client_version.digests. If it is set, a client for a platform
 	// that is missing from it, or with another digest, is refused.
 	ClientDigests map[string]string
+
+	// Run may be called from several goroutines. Downloads then proceed in
+	// parallel; only the read-modify-write of the index is serialized by mu,
+	// and a package file is written by one goroutine at a time (files).
+	mu    sync.Mutex
+	files keylock.Locker
 }
 
 // Request asks to mirror one version of one package.
@@ -107,7 +116,7 @@ const (
 )
 
 func kindOf(version string) bindingKind {
-	if index.IsHexDigest(version) {
+	if index.IsInstanceDigest(version) {
 		return bindNone
 	}
 	if _, ok := index.HexFromInstanceID(version); ok {
@@ -143,33 +152,22 @@ func (m *Mirror) loadIndex(ctx context.Context) (*index.Index, []byte, error) {
 	return idx, raw.Bytes(), nil
 }
 
-// Run mirrors one version of one package.
-func (m *Mirror) Run(ctx context.Context, req Request) (*Result, error) {
-	if !index.ValidPackageName(req.Package) {
-		return nil, fmt.Errorf("invalid package name %q", req.Package)
-	}
-	kind := kindOf(req.Version)
-	switch {
-	case req.Version == "":
-		return nil, errors.New("empty version")
-	case kind == bindTag && !index.ValidTag(req.Version):
-		return nil, fmt.Errorf("invalid tag %q", req.Version)
-	case kind == bindRef && !index.ValidRef(req.Version):
-		return nil, fmt.Errorf("invalid ref %q", req.Version)
-	}
+// plan is what a request means for the index as it is right now.
+type plan struct {
+	idx      *index.Index
+	oldRaw   []byte
+	res      *Result
+	existing *index.Instance
+}
 
+// plan loads the index and works out what the request would change. It is
+// called twice by Run: before the download, to find out whether there is
+// anything to do, and again under the lock just before the index is written,
+// because another request may have changed the index in the meantime.
+func (m *Mirror) plan(ctx context.Context, req Request, kind bindingKind, id, digest string) (*plan, error) {
 	idx, oldRaw, err := m.loadIndex(ctx)
 	if err != nil {
 		return nil, err
-	}
-
-	id, err := m.Upstream.Resolve(ctx, req.Package, req.Version)
-	if err != nil {
-		return nil, fmt.Errorf("resolving %s@%s upstream: %w", req.Package, req.Version, err)
-	}
-	digest, ok := index.HexFromInstanceID(id)
-	if !ok {
-		return nil, fmt.Errorf("%s@%s: upstream instance %q is not a SHA-256 instance ID", req.Package, req.Version, id)
 	}
 	res := &Result{InstanceID: id, HexDigest: digest}
 
@@ -203,30 +201,60 @@ func (m *Mirror) Run(ctx context.Context, req Request) (*Result, error) {
 				ErrConflict, req.Version, req.Package, current, digest)
 		}
 	}
+	return &plan{idx: idx, oldRaw: oldRaw, res: res, existing: existing}, nil
+}
 
-	if req.DryRun || !res.Changed() {
-		return res, nil
+// Run mirrors one version of one package. It is safe to call concurrently.
+func (m *Mirror) Run(ctx context.Context, req Request) (*Result, error) {
+	if !index.ValidPackageName(req.Package) {
+		return nil, fmt.Errorf("invalid package name %q", req.Package)
+	}
+	kind := kindOf(req.Version)
+	switch {
+	case req.Version == "":
+		return nil, errors.New("empty version")
+	case kind == bindTag && !index.ValidTag(req.Version):
+		return nil, fmt.Errorf("invalid tag %q", req.Version)
+	case kind == bindRef && !index.ValidRef(req.Version):
+		return nil, fmt.Errorf("invalid ref %q", req.Version)
 	}
 
+	id, err := m.Upstream.Resolve(ctx, req.Package, req.Version)
+	if err != nil {
+		return nil, fmt.Errorf("resolving %s@%s upstream: %w", req.Package, req.Version, err)
+	}
+	algo, digest, ok := index.ParseInstanceID(id)
+	if !ok {
+		return nil, fmt.Errorf("%s@%s: upstream instance %q is neither a SHA-256 nor a SHA-1 instance ID", req.Package, req.Version, id)
+	}
+
+	// First look, to find out whether there is anything to do.
+	m.mu.Lock()
+	first, err := m.plan(ctx, req, kind, id, digest)
+	m.mu.Unlock()
+	if err != nil {
+		return nil, err
+	}
+	if req.DryRun || !first.res.Changed() {
+		return first.res, nil
+	}
+
+	// The slow part, outside the index lock: download, verify and upload the
+	// file, and extract the CIPD client from it.
 	var inst index.Instance
-	if existing != nil {
-		inst = *existing
+	uploaded := false
+	if first.existing != nil {
+		inst = *first.existing
 	} else {
 		rel := InstancePath(req.Package, digest)
-		size, uploaded, err := m.ensureFile(ctx, req.Package, id, digest, rel)
+		size, up, err := m.ensureFile(ctx, req.Package, id, algo, digest, rel)
 		if err != nil {
 			return nil, err
 		}
-		res.Uploaded = uploaded
-		inst = index.Instance{
-			HashAlgo:  index.HashSHA256,
-			HexDigest: digest,
-			Size:      size,
-			File:      rel,
-		}
+		uploaded = up
+		inst = index.Instance{HashAlgo: algo, HexDigest: digest, Size: size, File: rel}
 	}
-
-	if res.ClientChanged {
+	if first.res.ClientChanged {
 		client, err := m.extractClient(ctx, req.Package, inst)
 		if err != nil {
 			return nil, err
@@ -234,33 +262,73 @@ func (m *Mirror) Run(ctx context.Context, req Request) (*Result, error) {
 		inst.Client = client
 	}
 
-	p := idx.AddInstance(req.Package, inst)
+	// Commit against the index as it is now.
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	cur, err := m.plan(ctx, req, kind, id, digest)
+	if err != nil {
+		return nil, err
+	}
+	cur.res.Uploaded = uploaded
+	if !cur.res.Changed() {
+		return cur.res, nil // a concurrent request already recorded all of it
+	}
+	if cur.existing != nil {
+		// Another request recorded the instance; keep what it recorded, and
+		// add the client only if it is still missing.
+		merged := *cur.existing
+		if merged.Client == nil {
+			merged.Client = inst.Client
+		}
+		inst = merged
+	}
+	if cur.res.ClientChanged && inst.Client == nil {
+		return nil, fmt.Errorf("%s: the index changed during the request and the CIPD client was not extracted, retry", req.Package)
+	}
+
+	p := cur.idx.AddInstance(req.Package, inst)
 	switch kind {
 	case bindTag:
 		p.Tags[req.Version] = digest
 	case bindRef:
 		p.Refs[req.Version] = digest
 	}
-	data, err := idx.Marshal()
+	data, err := cur.idx.Marshal()
 	if err != nil {
 		return nil, fmt.Errorf("new index is invalid: %w", err)
 	}
 
-	if oldRaw != nil {
+	if cur.oldRaw != nil {
 		name := fmt.Sprintf("%s/index-%s.json", snapshotDir, m.now().UTC().Format("20060102T150405.000000000Z"))
-		if err := m.Indexes.Put(ctx, name, bytes.NewReader(oldRaw), int64(len(oldRaw))); err != nil {
+		if err := m.Indexes.Put(ctx, name, bytes.NewReader(cur.oldRaw), int64(len(cur.oldRaw))); err != nil {
 			return nil, fmt.Errorf("saving the previous index: %w", err)
 		}
 	}
 	if err := m.Indexes.Put(ctx, index.FileName, bytes.NewReader(data), int64(len(data))); err != nil {
 		return nil, fmt.Errorf("writing the index: %w", err)
 	}
-	return res, nil
+	return cur.res, nil
 }
 
-// ensureFile makes sure the instance file is in Files and matches digest. It
-// returns the file size and whether a new file was written.
-func (m *Mirror) ensureFile(ctx context.Context, pkg, id, digest, rel string) (int64, bool, error) {
+// newHash returns a hash for the algorithm of an instance ID.
+func newHash(algo string) (hash.Hash, error) {
+	switch algo {
+	case index.HashSHA256:
+		return sha256.New(), nil
+	case index.HashSHA1:
+		return sha1.New(), nil
+	}
+	return nil, fmt.Errorf("unsupported hash algorithm %q", algo)
+}
+
+// ensureFile makes sure the instance file is in Files and matches digest,
+// which is computed with algo: the algorithm of the instance ID, SHA-256 for
+// current packages and SHA-1 for legacy ones. It returns the file size and
+// whether a new file was written.
+func (m *Mirror) ensureFile(ctx context.Context, pkg, id, algo, digest, rel string) (int64, bool, error) {
+	// Two requests may want the same file (a tag and a ref of one instance):
+	// the second waits, then finds the file in place and only verifies it.
+	defer m.files.Lock(rel)()
 	exists, err := m.Files.Exists(ctx, rel)
 	if err != nil {
 		return 0, false, err
@@ -273,7 +341,10 @@ func (m *Mirror) ensureFile(ctx context.Context, pkg, id, digest, rel string) (i
 			return 0, false, err
 		}
 		defer rc.Close()
-		h := sha256.New()
+		h, err := newHash(algo)
+		if err != nil {
+			return 0, false, err
+		}
 		n, err := io.Copy(h, rc)
 		if err != nil {
 			return 0, false, err
@@ -298,7 +369,10 @@ func (m *Mirror) ensureFile(ctx context.Context, pkg, id, digest, rel string) (i
 		return 0, false, err
 	}
 	defer f.Close()
-	h := sha256.New()
+	h, err := newHash(algo)
+	if err != nil {
+		return 0, false, err
+	}
 	size, err := io.Copy(h, f)
 	if err != nil {
 		return 0, false, err

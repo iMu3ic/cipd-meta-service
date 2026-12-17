@@ -92,7 +92,7 @@ func parseResolve(out []byte) (string, error) {
 	}
 	id := last[i+1:]
 	if _, ok := index.HexFromInstanceID(id); !ok {
-		return "", fmt.Errorf("cipd resolve returned %q, which is not a SHA-256 instance ID", id)
+		return "", fmt.Errorf("cipd resolve returned %q, which is neither a SHA-256 nor a SHA-1 instance ID", id)
 	}
 	return id, nil
 }

@@ -34,7 +34,8 @@ func main() {
 	gcsNexusBlobs := flag.String("gcs-nexus-blobs-url", "", "Nexus raw repository for GCS blobs (defaults to -nexus-files-url)")
 	gcsNexusIndex := flag.String("gcs-nexus-index-url", "", "Nexus raw repository for gcs-manifest.json (defaults to -nexus-index-url)")
 	token := flag.String("token", os.Getenv("CIPD_MIRROR_WORKER_TOKEN"), "bearer token (or CIPD_MIRROR_WORKER_TOKEN)")
-	timeout := flag.Duration("job-timeout", 8*time.Minute, "maximum duration of one mirror job")
+	timeout := flag.Duration("job-timeout", 8*time.Minute, "maximum duration of one mirror job; it starts when the job gets a slot")
+	maxParallel := flag.Int("max-parallel", mirrorworker.DefaultMaxParallel, "how many mirror jobs run at the same time (downloads are parallel, manifest writes are serialized)")
 	clientDigests := flag.String("client-digests", "", "depot_tools cipd_client_version.digests used to pin mirrored CIPD clients")
 	tlsCert := flag.String("tls-cert", "", "TLS certificate; requires -tls-key")
 	tlsKey := flag.String("tls-key", "", "TLS private key; requires -tls-cert")
@@ -131,7 +132,7 @@ func main() {
 		log.Fatal("GCS storage: use -store-dir, or configure CIPD Nexus storage and optional -gcs-nexus-blobs-url/-gcs-nexus-index-url")
 	}
 	gcsMirror := &gcsmirror.Mirror{Source: gcsSource, Blobs: gcsBlobs, Indexes: gcsIndexes}
-	h := &mirrorworker.Handler{Mirror: m, GCS: gcsMirror, Token: *token, Timeout: *timeout}
+	h := &mirrorworker.Handler{Mirror: m, GCS: gcsMirror, Token: *token, Timeout: *timeout, MaxParallel: *maxParallel}
 	if (*tlsCert == "") != (*tlsKey == "") {
 		log.Fatal("-tls-cert and -tls-key must be set together")
 	}

@@ -7,8 +7,10 @@ Intended for air-gapped or mirrored environments where the public CIPD backend
 is not reachable.
 
 **Status:** MVP. Verified with `cipd` 2.10.0 (depot_tools) for resolving by
-ref, tag and instance ID, and for the not-found path. Only SHA-256 instances
-are supported.
+ref, tag and instance ID, and for the not-found path. Instances with SHA-256
+IDs (current packages) and legacy SHA-1 IDs (40 hex characters, e.g.
+`infra/python/wheels/*`) are supported; `cipd-meta-mirror` verifies a
+downloaded file with the algorithm of its instance ID.
 
 ## Quick start
 
@@ -302,8 +304,14 @@ to public resolvers is blocked, and point `-cipd` at a real `cipd` binary
 rather than the `depot_tools` wrapper, which fetches its own client.
 
 If the worker is not configured, the existing read-only behavior is preserved.
-The worker serializes writes to both mutable manifests; use a private network
-and a strong token. Do not expose its HTTP endpoint to build runners or the
+The worker runs up to `-max-parallel` jobs at once (default 4): packages and
+objects download, verify and upload in parallel, and only the short
+read-modify-write of `index.json` and of `gcs-manifest.json` is serialized, so
+no update is lost. Identical requests share one job, and two requests for the
+same file or blob write it once. A job's `-job-timeout` starts when it gets a
+slot, not while it waits. Run one worker per index: two workers writing the
+same manifest can still overwrite each other. Use a private network and a
+strong token. Do not expose its HTTP endpoint to build runners or the
 public internet.
 
 The worker can also be started with `-tls-cert` and `-tls-key` when it must be

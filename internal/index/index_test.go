@@ -109,3 +109,38 @@ func TestParseRejectsTrailingData(t *testing.T) {
 		t.Fatal("expected error for trailing data")
 	}
 }
+
+func TestSHA1Instance(t *testing.T) {
+	s1 := strings.Repeat("e", 40)
+	idx := sample()
+	idx.Packages[pkgName].Instances = append(idx.Packages[pkgName].Instances,
+		Instance{HashAlgo: HashSHA1, HexDigest: s1, Size: 30, File: "legacy.cipd"})
+	idx.Packages[pkgName].Tags["version:0.9"] = s1
+	if err := idx.Validate(); err != nil {
+		t.Fatalf("a SHA-1 instance must be valid: %v", err)
+	}
+	for _, version := range []string{s1, "version:0.9"} {
+		inst, err := idx.Resolve(pkgName, version)
+		if err != nil || inst.HexDigest != s1 || inst.HashAlgo != HashSHA1 {
+			t.Fatalf("Resolve(%q) = %+v, %v", version, inst, err)
+		}
+	}
+	// An unknown SHA-1 is "not found", not an invalid ref.
+	if _, err := idx.Resolve(pkgName, strings.Repeat("f", 40)); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("got %v, want ErrNotFound", err)
+	}
+
+	// The algorithm must match the length of the digest.
+	for name, mutate := range map[string]func(i *Instance){
+		"sha1 algo with a sha256 digest": func(i *Instance) { i.HexDigest = d1 },
+		"sha256 algo with a sha1 digest": func(i *Instance) { i.HashAlgo = HashSHA256 },
+	} {
+		bad := sample()
+		inst := Instance{HashAlgo: HashSHA1, HexDigest: s1, Size: 1, File: "legacy.cipd"}
+		mutate(&inst)
+		bad.Packages[pkgName].Instances = append(bad.Packages[pkgName].Instances, inst)
+		if err := bad.Validate(); err == nil {
+			t.Errorf("%s: expected validation error", name)
+		}
+	}
+}

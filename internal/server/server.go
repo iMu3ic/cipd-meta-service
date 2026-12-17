@@ -297,11 +297,8 @@ func (s *Server) resolveVersion(w http.ResponseWriter, r *http.Request) {
 	}
 	slog.Info("package_resolved", "request_id", requestID(r), "method", "ResolveVersion", "package", req.GetPackage(), "version", req.GetVersion(), "instance_id", inst.HexDigest)
 	prpc.WriteMessage(w, &repopb.Instance{
-		Package: req.GetPackage(),
-		Instance: &caspb.ObjectRef{
-			HashAlgo:  caspb.HashAlgo_SHA256,
-			HexDigest: inst.HexDigest,
-		},
+		Package:  req.GetPackage(),
+		Instance: objectRef(inst),
 	})
 }
 
@@ -311,7 +308,7 @@ func (s *Server) getInstanceURL(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ref := req.GetInstance()
-	if ref == nil || ref.GetHashAlgo() != caspb.HashAlgo_SHA256 || !index.IsHexDigest(ref.GetHexDigest()) {
+	if !validObjectRef(ref) {
 		prpc.WriteError(w, prpc.CodeInvalidArgument, "unsupported or malformed instance reference")
 		return
 	}
@@ -329,6 +326,35 @@ func (s *Server) getInstanceURL(w http.ResponseWriter, r *http.Request) {
 	}
 	slog.Info("instance_url_resolved", "request_id", requestID(r), "package", req.GetPackage(), "instance_id", inst.HexDigest, "source", "mirror")
 	prpc.WriteMessage(w, &caspb.ObjectURL{SignedUrl: s.fileURL(inst.File)})
+}
+
+// objectRef describes an instance the way the cipd client expects it: with the
+// hash algorithm of the instance, which is SHA-1 for legacy packages.
+func objectRef(inst index.Instance) *caspb.ObjectRef {
+	algo := caspb.HashAlgo_SHA256
+	if inst.HashAlgo == index.HashSHA1 {
+		algo = caspb.HashAlgo_SHA1
+	}
+	return &caspb.ObjectRef{HashAlgo: algo, HexDigest: inst.HexDigest}
+}
+
+// validObjectRef reports whether ref names an instance by a SHA-256 or SHA-1
+// digest, and whether the digest has the length of the algorithm it claims.
+func validObjectRef(ref *caspb.ObjectRef) bool {
+	if ref == nil {
+		return false
+	}
+	algo, ok := index.AlgoOfHex(ref.GetHexDigest())
+	if !ok {
+		return false
+	}
+	switch ref.GetHashAlgo() {
+	case caspb.HashAlgo_SHA256:
+		return algo == index.HashSHA256
+	case caspb.HashAlgo_SHA1:
+		return algo == index.HashSHA1
+	}
+	return false
 }
 
 // fileURL is the URL a client downloads the stored file rel from: this
