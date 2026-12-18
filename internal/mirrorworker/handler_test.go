@@ -194,3 +194,52 @@ func TestWorkerRunsJobsInParallelUpToTheLimit(t *testing.T) {
 		t.Errorf("%d jobs ran at once, the limit is 3", peak)
 	}
 }
+
+func postWorker(h *Handler, path, body string) *httptest.ResponseRecorder {
+	r := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
+	r.Header.Set("Authorization", "Bearer secret")
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, r)
+	return w
+}
+
+func TestGCSPinsAndDryRun(t *testing.T) {
+	store := localfs.New(t.TempDir())
+	data := []byte("payload")
+	gm := &gcsmirror.Mirror{Source: testGCSSource{data: data}, Blobs: store, Indexes: store}
+	h := &Handler{GCS: gm, Token: "secret", Timeout: time.Minute}
+	sum, _, _ := gcs.Hashes(data)
+	const object = `"bucket":"bucket","name":"path/object","generation":"123"`
+
+	// A pin that does not match the content is refused, and nothing is stored.
+	w := postWorker(h, "/mirror/gcs", `{`+object+`,"expect_sha256":"`+strings.Repeat("0", 64)+`"}`)
+	if w.Code != http.StatusBadGateway {
+		t.Fatalf("wrong pin: status %d: %s", w.Code, w.Body.String())
+	}
+	if ok, _ := store.Exists(context.Background(), gcs.ManifestFileName); ok {
+		t.Fatal("a refused object must not reach the manifest")
+	}
+
+	// A dry run reports the change and writes nothing.
+	w = postWorker(h, "/mirror/gcs", `{`+object+`,"dry_run":true}`)
+	var resp mirrorapi.GCSResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil || w.Code != http.StatusOK || !resp.Changed || resp.Generation != "123" {
+		t.Fatalf("dry run: status %d, body %s, err %v", w.Code, w.Body.String(), err)
+	}
+	if ok, _ := store.Exists(context.Background(), gcs.ManifestFileName); ok {
+		t.Fatal("a dry run must not write the manifest")
+	}
+
+	// The right pin mirrors the object; asking again changes nothing.
+	body := `{` + object + `,"expect_sha256":"` + sum + `","expect_size":7}`
+	for i, wantChanged := range []bool{true, false} {
+		w = postWorker(h, "/mirror/gcs", body)
+		resp = mirrorapi.GCSResponse{}
+		if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil || w.Code != http.StatusOK {
+			t.Fatalf("request %d: status %d, body %s, err %v", i, w.Code, w.Body.String(), err)
+		}
+		if resp.Changed != wantChanged {
+			t.Errorf("request %d: changed=%v, want %v", i, resp.Changed, wantChanged)
+		}
+	}
+}

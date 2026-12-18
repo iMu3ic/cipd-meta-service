@@ -217,10 +217,62 @@ really talks to it. A request for an object that is not mirrored is logged as
 Limits: objects stored gzip-compressed at the source fail the hash check; there
 is no paging in listings; only anonymous reads are served.
 
+## Warming up from DEPS
+
+Mirroring on demand works, but the first `gclient sync` of a cold mirror then
+waits for every download. `scripts/warmup.sh` fills the mirror ahead of time,
+for all target OSes at once (Linux, Android, iOS, Mac, Windows). Run it in the
+sync zone, next to the worker:
+
+    export CIPD_MIRROR_WORKER_TOKEN=...
+    scripts/warmup.sh ~/webrtc -worker-url https://worker:8100 -dry-run   # what is missing
+    scripts/warmup.sh ~/webrtc -worker-url https://worker:8100            # mirror it
+
+It runs `gclient flatten` in the directory that holds `.gclient`, turns the
+result into two lists with `scripts/deps2list.py` (CIPD packages, and GCS
+objects), once per profile in the table at the top of `warmup.sh`, and sends
+them to the worker with `cipd-meta-warmup`. `gclient flatten` prints a GCS
+dependency only as `"url": "gs://bucket/object"`, so those objects are
+mirrored at their current generation and without the `sha256` and `size` pins
+of `DEPS`; `gclient` checks the pins itself when it downloads the object. A
+dependency that does carry the pins (`dep_type: gcs`) is checked at mirroring
+time too.
+The worker does the downloading and holds the storage credentials, so the job
+needs only the worker's address and token.
+
+- It is safe to run again: a version that is already mirrored costs one
+  upstream lookup. Refs are never moved, and a tag or generation that is
+  mirrored with other content is reported as a failure.
+- `-dry-run` exits with 2 if something is missing and 1 if a request failed,
+  which a CI job can tell apart. `-report FILE` writes the results as JSON.
+- A package whose name comes from `${{platform}}` is listed with the word
+  `optional` at the end of its line (`<package> <version> optional`), because
+  some platforms have no such package, for example there is no Android SDK for
+  Windows. If upstream says `no such package`, the item is reported as
+  `unavailable` and the run does not fail. Any other error, or a missing
+  package that is not optional, is still a failure.
+- Keep `-parallel` at most the worker's `-max-parallel`; extra requests wait
+  at the worker.
+- If `deps2list.py` stops on an unknown variable, pass it with
+  `EXTRA_SET="name=value"`.
+- The table in `warmup.sh` lists the combinations of host and target OS:
+  Android is built on Linux, iOS on a Mac, and the `-all` rows check out every
+  OS from one host, as a `gclient sync` with `target_os` set to all of them
+  does. That brings in what only a cross build fetches, for example the Linux
+  clang runtime on a Mac. By default all rows are used; `PROFILES="linux
+  android"` limits them, and the table is meant to be edited.
+- `examples/gitlab-ci-warmup.yml` shows a job that runs on `DEPS` changes and
+  every night.
+
+Not covered: what `runhooks` downloads (scripts can fetch anything). Run a real
+`gclient runhooks` in the sync zone through the service now and then, and add
+what shows up as `MISSING` or `unhandled:` in its log to the lists. Git
+repositories are not mirrored either.
+
 ## Security notes
 
 - Read-only: no registration, tags or ACL endpoints; they return Unimplemented.
-- The index is validated on load: SHA-256 digests only, no absolute or
+- The index is validated on load: SHA-256 or SHA-1 digests only, no absolute or
   parent-relative file paths, refs and tags must point to known instances.
 - Files outside the index are never served, regardless of path tricks.
 - Request bodies and index size are bounded; the HTTP server has timeouts.
@@ -230,8 +282,8 @@ is no paging in listings; only anonymous reads are served.
 ## Limitations
 
 - A tag maps to a single instance.
-- Packages are mirrored one version at a time; there is no automatic
-  discovery of what `DEPS` needs yet.
+- What `DEPS` needs is found by `scripts/warmup.sh` (see "Warming up from
+  DEPS"); what a hook downloads is not, and git repositories are not mirrored.
 - `DescribeInstance`, `DescribeClient` and other methods are not implemented.
 
 ## License

@@ -94,7 +94,9 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	started := time.Now()
-	key := req.Package + "\x00" + req.Version
+	// A dry run must not share a job with a real run: it would answer
+	// without mirroring anything.
+	key := fmt.Sprintf("%s\x00%s\x00%t", req.Package, req.Version, req.DryRun)
 	h.mu.Lock()
 	if h.flights == nil {
 		h.flights = make(map[string]*flight)
@@ -112,7 +114,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		// waits behind other jobs.
 		release := h.acquire()
 		ctx, cancel := context.WithTimeout(context.Background(), timeout)
-		f.result, f.err = h.Mirror.Run(ctx, mirror.Request{Package: req.Package, Version: req.Version})
+		f.result, f.err = h.Mirror.Run(ctx, mirror.Request{Package: req.Package, Version: req.Version, DryRun: req.DryRun})
 		cancel()
 		release()
 		h.mu.Lock()
@@ -135,9 +137,9 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewEncoder(w).Encode(map[string]string{"error": fmt.Sprintf("mirror failed: %v", f.err)})
 		return
 	}
-	slog.Info("mirror_worker_completed", "package", req.Package, "version", req.Version, "instance_id", f.result.InstanceID, "uploaded", f.result.Uploaded, "duration_ms", time.Since(started).Milliseconds())
+	slog.Info("mirror_worker_completed", "package", req.Package, "version", req.Version, "instance_id", f.result.InstanceID, "uploaded", f.result.Uploaded, "changed", f.result.Changed(), "dry_run", req.DryRun, "duration_ms", time.Since(started).Milliseconds())
 	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(mirrorapi.Response{InstanceID: f.result.InstanceID})
+	_ = json.NewEncoder(w).Encode(mirrorapi.Response{InstanceID: f.result.InstanceID, Changed: f.result.Changed()})
 }
 
 // serveGCS mirrors one GCS object. Objects download in parallel; the GCS
@@ -155,7 +157,8 @@ func (h *Handler) serveGCS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	started := time.Now()
-	key := "gcs\x00" + req.Bucket + "\x00" + req.Name + "\x00" + req.Generation
+	// Requests with other expectations or a dry run are different jobs.
+	key := fmt.Sprintf("gcs\x00%s\x00%s\x00%s\x00%s\x00%d\x00%t", req.Bucket, req.Name, req.Generation, req.ExpectSHA256, req.ExpectSize, req.DryRun)
 	h.mu.Lock()
 	if h.flights == nil {
 		h.flights = make(map[string]*flight)
@@ -171,7 +174,10 @@ func (h *Handler) serveGCS(w http.ResponseWriter, r *http.Request) {
 		}
 		release := h.acquire()
 		ctx, cancel := context.WithTimeout(context.Background(), timeout)
-		f.gcsResult, f.err = h.GCS.Run(ctx, gcsmirror.Request{Bucket: req.Bucket, Name: req.Name, Generation: req.Generation})
+		f.gcsResult, f.err = h.GCS.Run(ctx, gcsmirror.Request{
+			Bucket: req.Bucket, Name: req.Name, Generation: req.Generation,
+			ExpectSHA256: req.ExpectSHA256, ExpectSize: req.ExpectSize, DryRun: req.DryRun,
+		})
 		cancel()
 		release()
 		h.mu.Lock()
@@ -194,7 +200,7 @@ func (h *Handler) serveGCS(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewEncoder(w).Encode(map[string]string{"error": fmt.Sprintf("GCS mirror failed: %v", f.err)})
 		return
 	}
-	slog.Info("gcs_mirror_worker_completed", "bucket", req.Bucket, "object", req.Name, "generation", f.gcsResult.Generation, "duration_ms", time.Since(started).Milliseconds())
+	slog.Info("gcs_mirror_worker_completed", "bucket", req.Bucket, "object", req.Name, "generation", f.gcsResult.Generation, "changed", f.gcsResult.Changed(), "dry_run", req.DryRun, "duration_ms", time.Since(started).Milliseconds())
 	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(mirrorapi.GCSResponse{Generation: f.gcsResult.Generation})
+	_ = json.NewEncoder(w).Encode(mirrorapi.GCSResponse{Generation: f.gcsResult.Generation, Changed: f.gcsResult.Changed()})
 }

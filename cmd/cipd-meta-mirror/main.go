@@ -128,8 +128,12 @@ func requests(pkg, version, list string) ([]mirror.Request, error) {
 			continue
 		}
 		fields := strings.Fields(line)
+		// scripts/deps2list.py may add "optional" as a third word.
+		if len(fields) == 3 && fields[2] == "optional" {
+			fields = fields[:2]
+		}
 		if len(fields) != 2 {
-			return nil, fmt.Errorf("%s:%d: want \"<package> <version>\", got %q", list, n, line)
+			return nil, fmt.Errorf("%s:%d: want \"<package> <version> [optional]\", got %q", list, n, line)
 		}
 		reqs = append(reqs, mirror.Request{Package: fields[0], Version: fields[1]})
 	}
